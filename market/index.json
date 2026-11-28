@@ -46,6 +46,16 @@
       },
       "versions": [
         {
+          "version": "1.1.0",
+          "publishTimestamp": 1795896529,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/mark99i/dsh-mcp-toggle",
+            "commit": "4e3cf8d56d9562620603a6a277058ac4017089d1"
+          },
+          "engines": {}
+        },
+        {
           "version": "1.0.0",
           "publishTimestamp": 1793433600,
           "source": {
