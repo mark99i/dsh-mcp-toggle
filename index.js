@@ -1,34 +1,45 @@
 /**
  * dsh-mcp-toggle: per-session MCP tool availability toggle.
  *
- * Adds a switch next to the Agent Teams switch in the model/reasoning menu
- * and a `/mcp-tools` session command.
+ * Adds a switch next to the Agent Teams switch in the model/reasoning menu,
+ * a `/mcp-tools` session command, and a lead-facing `mcp_availability`
+ * tool (read or set) for teammate (subagent) sessions, which have no model
+ * menu.
  *
  * - Default (no explicit selection recorded): ON when MCP tools (`mcp__…`)
  *   were used in this session (root log or any live subagent's log), OFF
  *   otherwise — so a brand-new chat starts OFF.
  * - An explicit toggle is PINNED TO THE CHAT: the `/mcp-tools` invocation is
  *   durably recorded by the stock command executor as a `command/run` event
- *   in the session log, and this plugin derives the selection from that log.
- *   The pin survives host restarts, session resume, and compaction (the
- *   event is a log-only append, never a surface node). A forked chat starts
- *   without the parent's selection (the forked-in prefix is ignored).
+ *   in the RECEIVING session's log, and this plugin derives the selection
+ *   from that log. The pin survives host restarts, session resume, and
+ *   compaction (the event is a log-only append, never a surface node). A
+ *   forked chat starts without the parent's selection (the forked-in prefix
+ *   is ignored).
+ * - PER-AGENT effective value with inheritance and NO ceiling: each agent's
+ *   availability is its own pinned selection, else the pinned selection of
+ *   its tree's root (teammates inherit the lead's choice until overridden),
+ *   else the usage-derived tree default. A teammate may therefore be enabled
+ *   while its lead stays disabled. Any session of a tree may run the command
+ *   in its own chat; the lead may also read or flip a teammate through the
+ *   `mcp_availability` tool (a set runs the same stock command against the
+ *   target session — one implementation, durable pins either way; a read
+ *   computes the status line without recording anything).
  *
  * While the effective value is off, every `mcp__…` tool registration is
- * hidden from every agent of the session tree through
- * `agent.ctx.tools.restrict()`, so the tool declarations leave the LLM
- * request's `tools` array and stop consuming prompt tokens. Restrictions
- * are re-applied whenever the global tool registry changes (MCP server
- * connect/re-sync), a new agent joins the tree, or the projection view
- * changes (a recorded toggle).
+ * hidden from that agent through `agent.ctx.tools.restrict()`, so the tool
+ * declarations leave the LLM request's `tools` array and stop consuming
+ * prompt tokens. Restrictions are re-applied whenever the global tool
+ * registry changes (MCP server connect/re-sync), a new agent joins the
+ * tree, or the projection view changes (a recorded toggle).
  *
  * Guidance injections ride the EFFECTIVE-VALUE TRANSITIONS, not every
  * request: the projection fold records, for the `/mcp-tools` invocation
  * that changed the effective availability, a `flip` naming the command,
  * and the command handler (the single writer, shared by the model-menu
- * switch and the composer) delivers through `agent.inject()` (logged as
- * `agent/inbox/spliced`, entering the next admitted step as a user
- * message):
+ * switch, the composer, and the lead tool) delivers through
+ * `agent.inject()` (logged as `agent/inbox/spliced`, entering the next
+ * admitted step as a user message):
  *
  * - off→on — the MCP guidance: with `referencePath` configured and
  *   readable, that markdown file's content; otherwise a notice that MCP
@@ -37,8 +48,8 @@
  *   re-enable after a disable is reminded again; a no-op enable (already
  *   on) delivers nothing.
  * - on→off — a short notice that MCP tools are no longer available to the
- *   model in this session (declarations left the request; history is
- *   untouched) and how to enable them again.
+ *   model in this session and that only the user (or the lead tool) can
+ *   bring them back.
  *
  * Injections are live command-time side effects only: host restarts,
  * session resume, and forks never re-deliver (no handler runs), and the
@@ -56,15 +67,9 @@ import { isAbsolute, resolve } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { COMMAND_NAME, DISABLED_SOURCE_KIND, REFERENCE_SOURCE_KIND, createMcpToggleProjection } from './projection.js'
 
-/** Re-exported for consumers and tests. */
 export { COMMAND_NAME, DISABLED_SOURCE_KIND, REFERENCE_SOURCE_KIND }
 
-/**
- * Deep-freeze a plain-JSON message graph in place (the harness freezes every
- * published message; our injected content carries no live objects).
- * @param {unknown} value - graph root.
- * @returns the same root after every reachable enumerable child is frozen.
- */
+/** In-place deep freeze: the harness freezes every published message graph. */
 const deepFreeze = (value) => {
   const stack = [value]
   while (stack.length > 0) {
@@ -77,13 +82,9 @@ const deepFreeze = (value) => {
 }
 
 /**
- * Self-contained copy of the harness's `createUserMessage`: one identified,
- * deeply frozen user message. The durable wire format the Session validates
- * (non-empty `id`, `role: "user"`, `source.kind`, `content` blocks) is plain
- * JSON, so minting it here keeps this plugin free of a version-pinned
- * `@deepseek-ai/dsh-llm` dependency.
- * @param {{ content: unknown, source: unknown }} input - message content and producer source.
- * @returns the frozen user message with a fresh UUID identity.
+ * Self-contained copy of the harness `createUserMessage` (plain-JSON wire
+ * format), keeping this plugin free of a version-pinned `@deepseek-ai/dsh-llm`
+ * dependency.
  */
 const createUserMessage = (input) =>
   deepFreeze(structuredClone({ role: 'user', ...input, id: randomUUID() }))
@@ -91,38 +92,21 @@ const createUserMessage = (input) =>
 /** Services this plugin requires; without them it stays inactive instead of throwing. */
 export const inject = ['tools', 'sessionProjections', 'agents', 'subagents']
 
-/**
- * Plugin configuration.
- * @property {string} referencePath - workspace-relative (or absolute) path
- * of a markdown file injected into the dialogue on every off→on transition
- * of MCP tools in a chat; empty disables the file (a fallback notice is
- * injected instead).
- * @property {number} maxReferenceBytes - upper size limit for the file.
- */
+/** Plugin configuration (see the schemastery descriptions). */
 export const Config = z.object({
   referencePath: z.string().default('').description('Markdown file injected into the dialogue whenever MCP tools change from off to on in a session; workspace-relative or absolute. Empty injects a fallback notice instead.'),
   maxReferenceBytes: z.number().min(1).max(4 * 1024 * 1024).default(256 * 1024).description('Maximum size of the injected reference file in bytes.'),
 })
 
-/**
- * Stable plugin-owned identity for the command definition (the harness's
- * `CommandDefinitionId` brand is a compile-time-only cast; at runtime the
- * plain string is the same value).
- */
+/** Plugin-owned command identity; the harness's `CommandDefinitionId` brand is a compile-time-only cast. */
 const DEFINITION_ID = 'dsh-mcp-toggle'
 
-/**
- * Localized user-facing result text for the `/mcp-tools` command, keyed by
- * primary language subtag (mirrors the client module's locale set). The
- * durable `command/done` record stores the text in the user's language at
- * execution time. English is the fallback.
- */
+/** Localized command result text by primary language subtag (the client module's locale set); English fallback. */
 const COMMAND_TEXT = {
   en: {
     available: 'available', hidden: 'hidden', used: 'used', notUsed: 'not used',
     status: (state, usage) => `MCP tools: ${state} (session usage: ${usage}). Use "mcp-tools on", "mcp-tools off", or "mcp-tools toggle".`,
     changed: (state) => `MCP tools ${state} for this session.`,
-    rootOnly: 'run "/mcp-tools" from the root session',
     unknownArgument: (argument) => `unknown argument "${argument}": use on, off, or toggle`,
     readFailure: (failure) => `the MCP reference file could not be read: ${failure}`,
   },
@@ -130,7 +114,6 @@ const COMMAND_TEXT = {
     available: 'доступны', hidden: 'скрыты', used: 'использовались', notUsed: 'не использовались',
     status: (state, usage) => `Инструменты MCP: ${state} (использование в сессии: ${usage}). Используйте "mcp-tools on", "mcp-tools off" или "mcp-tools toggle".`,
     changed: (state) => `Инструменты MCP ${state} для этой сессии.`,
-    rootOnly: 'выполните "/mcp-tools" из корневой сессии',
     unknownArgument: (argument) => `неизвестный аргумент "${argument}": используйте on, off или toggle`,
     readFailure: (failure) => `не удалось прочитать справочный файл MCP: ${failure}`,
   },
@@ -138,7 +121,6 @@ const COMMAND_TEXT = {
     available: '可用', hidden: '已隐藏', used: '已使用', notUsed: '未使用',
     status: (state, usage) => `MCP 工具：${state}（会话使用情况：${usage}）。可使用 "mcp-tools on"、"mcp-tools off" 或 "mcp-tools toggle"。`,
     changed: (state) => `本会话的 MCP 工具${state}。`,
-    rootOnly: '请在根会话中运行 "/mcp-tools"',
     unknownArgument: (argument) => `未知参数 "${argument}"：请使用 on、off 或 toggle`,
     readFailure: (failure) => `无法读取 MCP 参考文件：${failure}`,
   },
@@ -146,7 +128,6 @@ const COMMAND_TEXT = {
     available: 'verfügbar', hidden: 'ausgeblendet', used: 'verwendet', notUsed: 'nicht verwendet',
     status: (state, usage) => `MCP-Tools: ${state} (Sitzungsnutzung: ${usage}). Verwenden Sie "mcp-tools on", "mcp-tools off" oder "mcp-tools toggle".`,
     changed: (state) => `MCP-Tools sind für diese Sitzung ${state}.`,
-    rootOnly: 'führen Sie "/mcp-tools" aus der Root-Sitzung aus',
     unknownArgument: (argument) => `unbekanntes Argument "${argument}": verwenden Sie on, off oder toggle`,
     readFailure: (failure) => `die MCP-Referenzdatei konnte nicht gelesen werden: ${failure}`,
   },
@@ -154,7 +135,6 @@ const COMMAND_TEXT = {
     available: 'disponibles', hidden: 'ocultas', used: 'usadas', notUsed: 'sin usar',
     status: (state, usage) => `Herramientas MCP: ${state} (uso en la sesión: ${usage}). Use "mcp-tools on", "mcp-tools off" o "mcp-tools toggle".`,
     changed: (state) => `Las herramientas MCP están ${state} en esta sesión.`,
-    rootOnly: 'ejecute "/mcp-tools" desde la sesión raíz',
     unknownArgument: (argument) => `argumento desconocido "${argument}": use on, off o toggle`,
     readFailure: (failure) => `no se pudo leer el archivo de referencia de MCP: ${failure}`,
   },
@@ -162,7 +142,6 @@ const COMMAND_TEXT = {
     available: 'disponibles', hidden: 'masqués', used: 'utilisés', notUsed: 'non utilisés',
     status: (state, usage) => `Outils MCP : ${state} (utilisation dans la session : ${usage}). Utilisez « mcp-tools on », « mcp-tools off » ou « mcp-tools toggle ».`,
     changed: (state) => `Les outils MCP sont ${state} pour cette session.`,
-    rootOnly: 'exécutez "/mcp-tools" depuis la session racine',
     unknownArgument: (argument) => `argument inconnu « ${argument} » : utilisez on, off ou toggle`,
     readFailure: (failure) => `impossible de lire le fichier de référence MCP : ${failure}`,
   },
@@ -170,7 +149,6 @@ const COMMAND_TEXT = {
     available: '利用可能', hidden: '非表示', used: '使用済み', notUsed: '未使用',
     status: (state, usage) => `MCP ツール: ${state}（セッションでの使用: ${usage}）。"mcp-tools on"、"mcp-tools off"、"mcp-tools toggle" を使用してください。`,
     changed: (state) => `このセッションの MCP ツールは${state}です。`,
-    rootOnly: 'ルートセッションから "/mcp-tools" を実行してください',
     unknownArgument: (argument) => `不明な引数 "${argument}"": on、off、toggle のいずれかを指定してください`,
     readFailure: (failure) => `MCP リファレンスファイルを読み込めませんでした: ${failure}`,
   },
@@ -178,7 +156,6 @@ const COMMAND_TEXT = {
     available: 'disponíveis', hidden: 'ocultas', used: 'usadas', notUsed: 'não usadas',
     status: (state, usage) => `Ferramentas MCP: ${state} (uso na sessão: ${usage}). Use "mcp-tools on", "mcp-tools off" ou "mcp-tools toggle".`,
     changed: (state) => `As ferramentas MCP estão ${state} nesta sessão.`,
-    rootOnly: 'execute "/mcp-tools" a partir da sessão raiz',
     unknownArgument: (argument) => `argumento desconhecido "${argument}": use on, off ou toggle`,
     readFailure: (failure) => `não foi possível ler o arquivo de referência do MCP: ${failure}`,
   },
@@ -191,7 +168,6 @@ const COMMAND_TEXT = {
  * @returns {Promise<() => void>} the plugin unload disposer.
  */
 export async function apply(ctx, config = {}) {
-  /** Current per-agent restriction disposers keyed by agent id. */
   const restrictionBook = new Map()
   /** Ready projection handle; undefined until registration settles. */
   let projectionHandle = undefined
@@ -207,10 +183,9 @@ export async function apply(ctx, config = {}) {
   }
 
   /**
-   * The user's UI language for command result text, read live from the
-   * stock settings service (the `locale` preference row the browser locale
-   * plugin projects). English when the service, the row, or the preference
-   * is absent (automatic browser-language selection stays host-invisible).
+   * The user's UI language, read live from the stock settings service's
+   * `locale` preference row; automatic browser-language selection stays
+   * host-invisible, so absent rows keep English.
    */
   const commandTextOf = () => {
     try {
@@ -240,7 +215,7 @@ export async function apply(ctx, config = {}) {
     }
   }
 
-  /** Projection state of one session, or undefined before the handle is ready. */
+  /** Projection state of one session; undefined until the handle settles or on lookup failure. */
   const stateOf = (session) => {
     if (projectionHandle === undefined || session === undefined) return undefined
     try {
@@ -250,11 +225,7 @@ export async function apply(ctx, config = {}) {
     }
   }
 
-  /**
-   * Whether any live member of the root's agent tree has called an `mcp__…`
-   * tool (root usage included). Subagent tool calls live in the children's
-   * own session logs, so the default inspects every live tree member.
-   */
+  /** Whether any live tree member called an `mcp__…` tool; subagent calls live in the children's own logs. */
   const mcpUsedInTree = (rootId) => {
     for (const agent of ctx.agents.list()) {
       const root = rootOf(agent)
@@ -265,26 +236,25 @@ export async function apply(ctx, config = {}) {
   }
 
   /**
-   * The chat's pinned selection, read from the root session's own projection
-   * state (agent ids equal their session ids). Undefined without a recorded
-   * `/mcp-tools on|off|toggle` invocation.
+   * Effective MCP availability for one agent, per-session with inheritance:
+   * the agent's own pinned `/mcp-tools` selection first, else the pinned
+   * selection of its tree's root (new teammates inherit the lead's choice),
+   * else the usage-derived tree default. There is deliberately NO ceiling:
+   * a teammate may be enabled while its lead stays disabled.
    */
-  const selectionOf = (rootId) => {
-    const root = ctx.agents.get(rootId)
-    return stateOf(root?.session)?.selection
+  const effectiveOfAgent = (agent) => {
+    if (agent === undefined) return false
+    const own = stateOf(agent.session)?.selection
+    if (own !== undefined) return own
+    const root = rootOf(agent)
+    if (root !== agent) {
+      const inherited = stateOf(root.session)?.selection
+      if (inherited !== undefined) return inherited
+    }
+    return mcpUsedInTree(root.session.id)
   }
 
-  /**
-   * Effective availability for one root session: the chat's pinned selection
-   * when present, otherwise the session default ("used in session" → on).
-   */
-  const effectiveOf = (rootId) => {
-    const selection = selectionOf(rootId)
-    if (selection !== undefined) return selection
-    return mcpUsedInTree(rootId)
-  }
-
-  /** Sorted names of every globally registered MCP tool right now. */
+  /** Sorted mcp__ tool names; the sort keeps the restriction deny key stable. */
   const mcpGlobalNames = () => {
     const names = []
     for (const definition of ctx.tools.definitions()) {
@@ -295,14 +265,9 @@ export async function apply(ctx, config = {}) {
     return names.sort()
   }
 
-  /**
-   * Reconcile one agent's restriction with the current effective state and
-   * the current global MCP tool set. Idempotent: an unchanged restriction is
-   * left alone.
-   */
+  /** Reconcile one agent's restriction; idempotent while the deny set is unchanged. */
   const syncAgentInner = (agent) => {
-    const rootId = rootOf(agent).session.id
-    const hide = effectiveOf(rootId) === false
+    const hide = effectiveOfAgent(agent) === false
     const names = hide ? mcpGlobalNames() : []
     const key = names.join('\u0000')
     const entry = restrictionBook.get(agent.id)
@@ -324,7 +289,6 @@ export async function apply(ctx, config = {}) {
     }
   }
 
-  /** Sync every live agent and forget agents that are no longer live. */
   const syncAllInner = () => {
     const live = new Set()
     for (const agent of ctx.agents.list()) {
@@ -358,51 +322,31 @@ export async function apply(ctx, config = {}) {
     }
   }
 
-  /** Latched single-agent sync (event listeners). */
   const syncAgent = (agent) => reconcile(() => syncAgentInner(agent))
-  /** Latched full sync (event listeners and the initial pass). */
   const syncAll = () => reconcile(syncAllInner)
 
-  /**
-   * Shared tail of the fallback notice injected when no reference file
-   * could be delivered.
-   */
   const NOTICE_TAIL = 'Before calling any mcp__ tool, read the MCP usage reference required by this workspace\'s rules — for example the workspace\'s AGENTS.md or the MCP handover document it names — and follow it.'
 
-  /**
-   * Wrap one injected guidance body in a complete `<system-reminder>` frame,
-   * the harness's own convention for producer-supplied context riding a
-   * user-role message (AGENTS.md baselines and runtime-context snapshots use
-   * the same frame). A literal closing tag inside the body is escaped the
-   * same way the harness escapes it, so file content cannot break the frame.
-   */
+  /** Frame producer-supplied context like the harness does; escape the closing tag so file content cannot break the frame. */
   const REMINDER_CLOSE = '</system-reminder>'
   const reminderFrame = (body) => `<system-reminder>\n${body.replaceAll(REMINDER_CLOSE, '<\\/system-reminder>')}\n${REMINDER_CLOSE}`
 
   /**
-   * Inject the MCP enable guidance into a root session's dialogue on an
-   * off→on transition: the configured reference file's content when it is
-   * readable, otherwise a notice that MCP tools are enabled and that their
-   * usage reference must be read according to this workspace's rules.
-   * Delivered on EVERY off→on transition (a no-op enable delivers nothing),
-   * and never re-delivered by restarts, resume, or forks: the injection is
-   * a live command-time side effect only. The text rides a
-   * `<system-reminder>` frame and the source declares the chat's `notice`
-   * context form with a one-line summary, so the model reads it as system
-   * guidance and the chat renders it as a collapsed context row instead of
-   * a user bubble.
-   * @param {import('@deepseek-ai/dsh-agent').Agent} root - exact live root agent.
-   * @returns {Promise<string | undefined>} a failure note when the configured
-   * file could not be read, or undefined on success.
+   * Inject the MCP enable guidance into the target's dialogue on an off→on
+   * transition: the configured reference file, else a fallback notice. A
+   * live command-time side effect only (never re-delivered by restarts,
+   * resume, or forks), riding a `<system-reminder>` frame and the `notice`
+   * context form (collapsed chat row, not a user bubble).
+   * @returns a failure note when the configured file could not be read.
    */
-  const injectReference = async (root) => {
+  const injectReference = async (agent) => {
     const referencePath = typeof config.referencePath === 'string' ? config.referencePath.trim() : ''
     const limit = typeof config.maxReferenceBytes === 'number' ? config.maxReferenceBytes : 256 * 1024
     let text = undefined
     let failure = undefined
     if (referencePath !== '') {
-      const base = typeof root.session.header.cwd === 'string' && root.session.header.cwd !== ''
-        ? root.session.header.cwd
+      const base = typeof agent.session.header.cwd === 'string' && agent.session.header.cwd !== ''
+        ? agent.session.header.cwd
         : process.cwd()
       const file = isAbsolute(referencePath) ? referencePath : resolve(base, referencePath)
       try {
@@ -422,7 +366,7 @@ export async function apply(ctx, config = {}) {
       : failure === undefined
         ? reminderFrame(`MCP tools were just enabled for this session. No MCP reference file is configured for this deployment. ${NOTICE_TAIL}`)
         : reminderFrame(`MCP tools were just enabled for this session. The configured MCP reference file (${referencePath}) could not be read: ${failure}. ${NOTICE_TAIL}`)
-    root.inject(createUserMessage({
+    agent.inject(createUserMessage({
       content: [{ type: 'text', text: guidance }],
       source: {
         kind: REFERENCE_SOURCE_KIND,
@@ -437,18 +381,12 @@ export async function apply(ctx, config = {}) {
   }
 
   /**
-   * Inject the MCP unavailability notice into a root session's dialogue on
-   * an on→off transition: mcp__ tool declarations left the model request
-   * (and stopped consuming prompt tokens), existing history is untouched,
-   * and — since only the user can re-enable them — the model must ask the
-   * user when a task needs MCP tools. Framed and formed like the enable
-   * guidance: a `<system-reminder>` body the model reads as system
-   * guidance, and a `notice` context form with a one-line summary the
-   * collapsed chat row shows.
-   * @param {import('@deepseek-ai/dsh-agent').Agent} root - exact live root agent.
+   * Inject the on→off unavailability notice: declarations left the request,
+   * history is untouched, and only the user can re-enable them, so the model
+   * must ask. Framed and formed like the enable guidance.
    */
-  const injectDisabled = (root) => {
-    root.inject(createUserMessage({
+  const injectDisabled = (agent) => {
+    agent.inject(createUserMessage({
       content: [{
         type: 'text',
         text: reminderFrame('MCP tools are now disabled in this session: mcp__ tool declarations no longer reach the model and stop consuming prompt tokens, while existing session history is untouched. Callers other than the model (such as MCP resource reads) are unaffected. You cannot re-enable them yourself: if the task needs MCP tools, ask the user to turn them back on — the "MCP tools" switch in the model/reasoning menu or the "/mcp-tools on" command.'),
@@ -465,68 +403,143 @@ export async function apply(ctx, config = {}) {
   projectionHandle = unregisterProjection
 
   const offAgentCreated = ctx.on('agent/created', ({ agent }) => { syncAgent(agent) })
-  // Our own restrict()/dispose() calls emit `tools/change`; the reconcile
-  // latch makes that echo a no-op instead of a loop.
+  // Our own restrict()/dispose() calls emit `tools/change`; the latch eats that echo.
   const offToolsChange = ctx.on('tools/change', () => { syncAll() })
-  // A recorded toggle (or first MCP usage) changes the wire view; re-sync
-  // the tree's restrictions from the new effective value. The listener runs
-  // synchronously inside the committed event's session/event handling.
+  // A recorded toggle or first MCP usage changed the wire view.
   const offViewChange = ctx.sessionProjections.onEventChanged((session, changes) => {
     if (!changes.some((change) => change.key === 'mcpTools')) return
     syncAll()
   })
 
-  // The injected child is owned by this plugin's context and additionally
-  // disposed explicitly below, so the command unregisters on either path.
-  // The command executor durably records every invocation as a
-  // `command/run` event in the session log BEFORE this handler runs, so the
-  // selection (and, when the effective value changed, the fold's `flip`
-  // naming this invocation's `commandId`) is already pinned when the
-  // handler reads it; the handler validates, reports, and delivers the
-  // transition guidance.
-  const commandsFiber = ctx.inject(['commands'], (commandCtx) => commandCtx.commands.register({
-    definitionId: DEFINITION_ID,
-    name: COMMAND_NAME,
-    description: 'Control MCP tool availability for this session (on, off, toggle, or empty for status)',
-    input: { hint: '<on|off|toggle>' },
-    handler: async ({ agent, commandId, rawInput }) => {
-      const root = rootOf(agent)
-      // The pin is a command/run event in the receiving session's log; only a
-      // root invocation pins the tree it governs (the model-menu switch and
-      // the root composer both address the root agent).
-      if (root !== agent) {
-        return { kind: 'error', text: commandTextOf().rootOnly }
-      }
-      const rootId = root.session.id
-      const argument = rawInput.trim().toLowerCase()
-      if (argument === '') {
+  // The child is owned by this plugin's context and additionally disposed
+  // below, so both registrations unregister on either path. The executor
+  // durably records each invocation as a `command/run` event in the
+  // RECEIVING session's log BEFORE the handler runs, so the selection and
+  // the fold's `flip` are already pinned when the handler reads them. Any
+  // session of a tree may pin its own value; the root chat pins what
+  // teammates inherit.
+  const commandsFiber = ctx.inject(['commands'], (commandCtx) => {
+    const unregisterCommand = commandCtx.commands.register({
+      definitionId: DEFINITION_ID,
+      name: COMMAND_NAME,
+      description: 'Control MCP tool availability for this session (on, off, toggle, or empty for status)',
+      input: { hint: '<on|off|toggle>' },
+      handler: async ({ agent, commandId, rawInput }) => {
+        const root = rootOf(agent)
+        const rootId = root.session.id
+        const argument = rawInput.trim().toLowerCase()
+        if (argument === '') {
+          const text = commandTextOf()
+          const state = effectiveOfAgent(agent) ? text.available : text.hidden
+          const usage = mcpUsedInTree(rootId) ? text.used : text.notUsed
+          return { kind: 'success', text: text.status(state, usage) }
+        }
+        if (argument !== 'on' && argument !== 'off' && argument !== 'toggle') {
+          return { kind: 'error', text: commandTextOf().unknownArgument(argument) }
+        }
         const text = commandTextOf()
-        const state = effectiveOf(rootId) ? text.available : text.hidden
-        const usage = mcpUsedInTree(rootId) ? text.used : text.notUsed
-        return { kind: 'success', text: text.status(state, usage) }
-      }
-      if (argument !== 'on' && argument !== 'off' && argument !== 'toggle') {
-        return { kind: 'error', text: commandTextOf().unknownArgument(argument) }
-      }
-      const text = commandTextOf()
-      const next = effectiveOf(rootId)
-      let note
-      // This invocation changed the effective availability: deliver the
-      // matching guidance — the MCP reference (or its fallback notice) on
-      // off→on, the unavailability notice on on→off. A no-op invocation
-      // (already in the target state) matches no flip and delivers nothing.
-      const flip = stateOf(root.session)?.flip
-      if (flip !== undefined && flip.commandId === commandId) {
-        note = flip.to === true
-          ? await injectReference(root)
-          : (injectDisabled(root), undefined)
-      }
-      return {
-        kind: 'success',
-        text: `${text.changed(next ? text.available : text.hidden)}${note === undefined ? '' : ` (${note})`}`,
-      }
-    },
-  }))
+        const next = effectiveOfAgent(agent)
+        let note
+        // Only a flip matching this invocation's commandId delivers guidance;
+        // a no-op invocation matches nothing.
+        const flip = stateOf(agent.session)?.flip
+        if (flip !== undefined && flip.commandId === commandId) {
+          note = flip.to === true
+            ? await injectReference(agent)
+            : (injectDisabled(agent), undefined)
+        }
+        return {
+          kind: 'success',
+          text: `${text.changed(next ? text.available : text.hidden)}${note === undefined ? '' : ` (${note})`}`,
+        }
+      },
+    })
+
+    // Lead tool: writes reuse the stock command against the target (pin,
+    // guidance, localized text); reads are pure getters that record nothing
+    // in the target's log. Registered on the commands child (still the
+    // global tool layer) and disposed with it.
+    const unregisterTool = commandCtx.tools.register({
+      name: 'mcp_availability',
+      description: 'Read or set MCP tool availability for teammate (subagent) sessions. Only the lead (root) session may set values or read other sessions. A teammate may call this only for itself, without "on", to read its own status — and must ask the lead to enable it. Each teammate keeps its own durable choice that overrides the inherited lead value: enabling gives that session the mcp__ tools and injects the MCP usage guidance into its dialogue; disabling hides them and notifies it. The lead\'s own setting does not cap teammates — teammates may stay enabled while the lead is disabled — but the lead\'s own availability is user-controlled. A set choice survives restarts and session resume.',
+      parameters: {
+        type: 'object',
+        properties: {
+          session: { type: 'string', description: 'Teammate name or session id (a teammate must pass its own; the lead may pass any member of its tree except itself).' },
+          on: { type: 'boolean', description: 'Omit to read the current status. true/false sets availability — lead only.' },
+        },
+        required: ['session'],
+      },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            ok: { type: 'boolean' },
+            message: { type: 'string' },
+          },
+          required: ['ok', 'message'],
+          additionalProperties: false,
+        },
+        render: (args, value) => [{ type: 'text', text: String(value?.message ?? '') }],
+      },
+      execute: async (args, exec) => {
+        const caller = exec.agent
+        const callerRoot = rootOf(caller)
+        const callerIsLead = callerRoot === caller
+        const session = typeof args?.session === 'string' ? args.session.trim() : ''
+        const on = args?.on
+        if (session === '' || (on !== undefined && typeof on !== 'boolean')) {
+          return { ok: false, message: 'invalid arguments: "session" must be a non-empty teammate name or session id, and "on", when present, must be a boolean' }
+        }
+        let target = ctx.agents.get(session)
+        if (target === undefined) {
+          try {
+            const id = await ctx.subagents.resolveName(caller, session, exec.signal)
+            target = id === undefined ? undefined : ctx.agents.get(id)
+          } catch {
+            target = undefined
+          }
+        }
+        if (target === undefined) {
+          return { ok: false, message: `no live teammate session "${session}" in this tree` }
+        }
+        if (rootOf(target) !== callerRoot) {
+          return { ok: false, message: `session "${session}" is not a member of this tree` }
+        }
+        if (!callerIsLead) {
+          // Teammates: self-read only; every change goes through the lead.
+          if (target !== caller) {
+            return { ok: false, message: 'only the lead may read or manage other sessions\' MCP availability' }
+          }
+          if (on !== undefined) {
+            return { ok: false, message: 'only the lead can change MCP availability.\nTo enable it for this session, ask the lead.' }
+          }
+          return { ok: true, message: `MCP availability is currently ${effectiveOfAgent(caller) ? 'on' : 'off'} for this chat.\nTo enable it, ask the lead.` }
+        }
+        if (target === caller) {
+          return { ok: false, message: `MCP availability is user-controlled and currently ${effectiveOfAgent(caller) ? 'on' : 'off'} for this chat.\nIf you need to change it, ask the user (the "MCP tools" switch in the model/reasoning menu or the "/mcp-tools" command); this tool only manages teammates.` }
+        }
+        if (on === undefined) {
+          const text = commandTextOf()
+          const state = effectiveOfAgent(target) ? text.available : text.hidden
+          const usage = mcpUsedInTree(caller.session.id) ? text.used : text.notUsed
+          return { ok: true, message: text.status(state, usage) }
+        }
+        const execution = await commandCtx.commands.execute(target, `/mcp-tools ${on ? 'on' : 'off'}`, [], exec.signal)
+        if (execution === undefined) {
+          return { ok: false, message: 'the /mcp-tools command did not execute' }
+        }
+        return execution.result.kind === 'error'
+          ? { ok: false, message: execution.result.text }
+          : { ok: true, message: execution.result.text }
+      },
+    })
+
+    return () => {
+      unregisterCommand()
+      unregisterTool()
+    }
+  })
 
   // Agents that existed before the projection settled (resume path).
   syncAll()

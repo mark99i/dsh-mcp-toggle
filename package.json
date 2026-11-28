@@ -1,6 +1,6 @@
 {
   "name": "dsh-mcp-toggle",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "description": "Per-session MCP tool availability toggle for DeepSeek Harness: a model-menu switch plus /mcp-tools command, defaulting to whether the session used MCP tools",
   "license": "MIT",
@@ -16,13 +16,28 @@
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
-  "files": ["index.js", "projection.js", "client.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg", "README.md", "README.ru.md", "LICENSE"],
+  "files": [
+    "index.js",
+    "projection.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "README.ru.md",
+    "LICENSE"
+  ],
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
     "client": {
       "platform": "web",
       "immediately": true,
-      "inject": ["@deepseek-ai/dsh-client-ui-model-selection"]
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-model-selection"
+      ]
     }
   },
   "scripts": {

@@ -35,13 +35,11 @@ import { z } from 'zod'
 /** Model-facing namespace prefix of every MCP-bridged tool (dsh-mcp-client contract). */
 export const MCP_TOOL_PREFIX = 'mcp__'
 
-/** The `/` command name this plugin registers (no builtin collision). */
+/** The `/` command name this plugin registers. */
 export const COMMAND_NAME = 'mcp-tools'
 
-/** Producer source kind of the injected MCP enable guidance message. */
 export const REFERENCE_SOURCE_KIND = 'mcp-toggle/reference'
 
-/** Producer source kind of the injected MCP-disabled notice message. */
 export const DISABLED_SOURCE_KIND = 'mcp-toggle/disabled'
 
 /** Selection arguments the fold understands. */
@@ -49,20 +47,10 @@ const ON = 'on'
 const OFF = 'off'
 const TOGGLE = 'toggle'
 
-/**
- * Whether one tool-call event name counts as MCP usage.
- * @param {unknown} name - the `name` field of a `tool/call` / `tool/ptc-dispatch` event.
- * @returns {boolean} true for `mcp__…` names.
- */
 export function isMcpToolName(name) {
   return typeof name === 'string' && name.startsWith(MCP_TOOL_PREFIX)
 }
 
-/**
- * Normalize one recorded command argument.
- * @param {unknown} args - the `args` field of a `command/run` event.
- * @returns {string} the trimmed lowercase argument, or `''`.
- */
 export function normalizeCommandArgument(args) {
   return typeof args === 'string' ? args.trim().toLowerCase() : ''
 }

@@ -12,30 +12,48 @@ to the model in this session. The same control is available as the
   `tool/ptc-dispatch` whose tool name starts with `mcp__`, in the root
   session or any live subagent of its tree), and **off** when they were not.
   A brand-new chat therefore starts **off**.
-- **An explicit toggle is pinned to the chat**: the `/mcp-tools` invocation
-  is durably recorded by the stock command executor as a `command/run` event
-  in the session log, and this plugin derives the selection from that log.
-  The pin survives host restarts, session resume, page reloads, and
-  compaction (the event is a log-only append, never a surface node).
-- **While off**, every `mcp__…` tool registration is hidden from every agent
-  of the session tree (via the stock `tools.restrict()` mechanism). The tool
-  declarations then leave the LLM request's `tools` array, so they stop
-  consuming prompt tokens; existing session history is untouched. When a
-  hidden MCP server reconnects or changes its tool list, the restriction is
-  re-applied automatically.
+- **An explicit toggle is pinned to the receiving chat**: the `/mcp-tools`
+  invocation is durably recorded by the stock command executor as a
+  `command/run` event in the receiving session's log, and this plugin
+  derives the selection from that log. The pin survives host restarts,
+  session resume, page reloads, and compaction (the event is a log-only
+  append, never a surface node).
+- **Per-agent effective value with inheritance and no ceiling**: each
+  agent's availability is its own pinned selection, else the pinned
+  selection of its tree's root (teammates inherit the lead's choice until
+  they pin their own), else the usage-derived tree default. A teammate may
+  therefore be enabled while its lead stays disabled.
+- **While off**, every `mcp__…` tool registration is hidden from that agent
+  (via the stock `tools.restrict()` mechanism). The tool declarations then
+  leave that agent's LLM request `tools` array, so they stop consuming
+  prompt tokens; existing session history is untouched. When a hidden MCP
+  server reconnects or changes its tool list, the restriction is re-applied
+  automatically.
 - **While on**, behavior is identical to a profile without this plugin.
 
 ## Usage
 
 - Model menu: toggle **MCP tools** next to *Enable agent teamwork*.
-- Command (root session only): `/mcp-tools on`, `/mcp-tools off`,
-  `/mcp-tools toggle`, or `/mcp-tools` to print the current state.
-  Every invocation lands in the session's audit trail as the stock
-  `command/run`/`command/done` pair. Result text is localized to the
-  user's UI language (the stock `locale` preference row, read live through
-  the settings service; English when no preference is set), and the
-  durable `command/done` record stores it in that language at execution
-  time.
+- Command (any session of a tree, typed in that chat's composer):
+  `/mcp-tools on`, `/mcp-tools off`, `/mcp-tools toggle`, or `/mcp-tools`
+  to print the current state — the receiving session's own value. Every
+  invocation lands in that session's audit trail as the stock
+  `command/run`/`command/done` pair.
+- **Lead tool** (teammate chats have no model menu):
+  `mcp_availability {session, on?}` — read or set MCP availability for one
+  teammate session of the caller's tree, by teammate name or session id.
+  Only the lead (root) session of a tree may call it; the target must be a
+  live member of that tree, never the lead itself — the lead's own availability is user-controlled, and the tool refuses self-targets (the refusal reports the lead's current value). A teammate may call the tool only for itself, without `on`: it gets its own status plus the instruction to ask the lead to enable; writes and other-session reads by teammates are refused. A set runs
+  the same stock `/mcp-tools` command against the target, so the pin is
+  durable, the guidance injection fires in the teammate's dialogue, and
+  the result text is localized like the command's; a read (omit `on`) is a
+  pure getter that computes the localized status line without recording
+  anything in the target's log (the tool call itself is audited in the
+  caller's log as usual).
+- Result text (command and tool) is localized to the user's UI language
+  (the stock `locale` preference row, read live through the settings
+  service; English when no preference is set), and the durable
+  `command/done` record stores it in that language at execution time.
 
 ## Settings
 
@@ -104,8 +122,12 @@ the usage-derived default (no explicit toggle) never trigger a delivery.
 - A forked chat ignores selection pins inside the forked-in prefix (the
   fork starts unpinned, like a new chat), while inherited MCP usage still
   counts toward the usage-derived default.
-- `/mcp-tools` invoked in a subagent chat is refused: its `command/run`
-  would pin the child's log, not the tree's root.
+- `/mcp-tools` works in any session of a tree; its `command/run` pins the
+  receiving session's own log, so a teammate chat changes only that
+  teammate.
+- The lead tool refuses non-root callers, targets outside the caller's
+  tree, and unknown teammate names; it resolves teammate names through the
+  stock subagent name resolution.
 - Subagent MCP usage counts toward the root's default only while those
   subagents are live in the tree (their tool calls live in their own logs).
 - MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`,
