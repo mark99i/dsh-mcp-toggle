@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MCP tools toggle",
+    "description": "Adds a per-session switch in the model menu and a /mcp-tools command that control whether MCP server tools are offered to the model. The default is derived from the session itself: on when MCP tools were used in it, off otherwise. While off, MCP tool declarations leave the request and stop consuming prompt tokens. An explicit choice is pinned to this chat and survives restarts. Every off→on transition injects a workspace markdown reference (or a notice to read the workspace rules); every on→off transition injects a notice that MCP tools are no longer available.",
+    "detail": "docs/DETAIL.md"
+  }
+}

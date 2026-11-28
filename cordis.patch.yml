@@ -1,0 +1,15 @@
+# dsh-mcp-toggle bundle: per-session MCP tool availability toggle.
+# One Host row (the plugin service) and one Client row (the browser module).
+# Both rows share the package; the loader resolves `.` for the Host and
+# `./client` for the web platform from the same `dsh` manifest section.
+#
+# Optional reference injection: point referencePath at a markdown file from
+# the workspace (relative to the session's working directory, or absolute).
+# It is injected into the dialogue the first time MCP tools are explicitly
+# enabled in a chat, and never duplicated afterwards.
+- insert:
+    - id: mcp-toggle
+      name: 'dsh-mcp-toggle'
+      config:
+        # referencePath: windows-mcp-handover.md
+        # maxReferenceBytes: 262144

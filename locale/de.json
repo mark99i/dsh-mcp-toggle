@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MCP-Tools-Schalter",
+    "description": "Fügt im Modellmenü einen sitzungsbezogenen Schalter und einen /mcp-tools-Befehl hinzu, die steuern, ob dem Modell MCP-Server-Werkzeuge angeboten werden. Der Standardwert folgt der Sitzung: an, wenn MCP-Tools in ihr verwendet wurden, sonst aus. Ausgeschaltet bleiben MCP-Werkzeugdeklarationen außerhalb der Modellanfrage und verbrauchen keine Prompt-Tokens. Eine explizite Wahl ist an diesen Chat gebunden und übersteht Neustarts. Jeder Aus→Ein-Übergang injiziert eine Markdown-Referenz aus dem Workspace (oder einen Hinweis, die Workspace-Regeln zu lesen); jeder Ein→Aus-Übergang injiziert einen Hinweis, dass MCP-Tools nicht mehr verfügbar sind.",
+    "detail": "docs/DETAIL.md"
+  }
+}

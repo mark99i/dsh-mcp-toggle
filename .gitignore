@@ -1,0 +1,9 @@
+# Dependencies (the local-dir install's DSH-package symlinks live here too).
+node_modules/
+# Packed artifacts.
+*.tgz
+# npm cache/log leftovers.
+npm-debug.log*
+# OS noise.
+.DS_Store
+Thumbs.db

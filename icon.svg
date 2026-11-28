@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+  <!-- dsh-mcp-toggle: a session switch gating a plug (MCP connection) -->
+  <rect x="3" y="14" width="30" height="8" rx="4" fill="#5a6472"/>
+  <circle cx="25" cy="18" r="5" fill="#d8e1ea"/>
+  <!-- plug body reaching toward the switch -->
+  <path d="M6 12 v3 h3 v6 H6 v3 H3 v-12 z" fill="#d8e1ea"/>
+  <rect x="10" y="16.6" width="5" height="1.4" rx="0.7" fill="#d8e1ea"/>
+  <rect x="10" y="18.6" width="3.6" height="1.4" rx="0.7" fill="#d8e1ea"/>
+  <circle cx="25" cy="18" r="2.2" fill="#5a6472"/>
+</svg>

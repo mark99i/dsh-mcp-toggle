@@ -1,0 +1,45 @@
+# dsh-mcp-toggle
+
+Per-session MCP tool availability toggle for DeepSeek Harness: an
+**"MCP tools"** switch in the model/reasoning menu (next to "Enable agent
+teamwork") plus the `/mcp-tools` session command.
+
+- **Default value** is derived from the session itself: on when MCP tools
+  (`mcp__…`) were used in it, off otherwise — a brand-new chat starts off.
+- **An explicit toggle is pinned to the chat**: every `/mcp-tools`
+  invocation is durably recorded by the stock command executor as a
+  `command/run` event in the session log, and the value is derived from
+  that log — it survives host restarts, session resume, page reloads, and
+  compaction.
+- While off, MCP tool declarations leave the request's `tools` array and
+  stop consuming prompt tokens (via the stock `tools.restrict()` mechanism).
+
+- **referencePath setting**: a workspace markdown file (e.g.
+  windows-mcp-handover.md) injected into the dialogue on **every off→on
+  transition** of the MCP toggle in a chat — a re-enable after a disable is
+  reminded again, while a no-op enable (already on) delivers nothing. When
+  no file is configured or it cannot be read, a notice is injected instead:
+  MCP tools are enabled; read the usage reference required by the workspace
+  rules (AGENTS.md).
+- **Turning MCP tools off injects a short notice** into the dialogue that
+  the tools are no longer available to the model in this session — and,
+  since only the user can re-enable them, that the model must ask the user
+  (the model-menu switch or `/mcp-tools on`) when a task needs them. On
+  every on→off transition.
+
+Injections ride transitions only — never every request — and are live
+command-time effects: restarts, resume, and forks replay nothing. Each
+injected message rides a `<system-reminder>` frame (the harness's own
+convention for system guidance on a user-role message) and renders in the
+chat as a collapsed context row, not a user bubble.
+
+Command (root session only): `/mcp-tools on|off|toggle` (bare invocation
+prints the state). Result text is localized to the user's UI language
+(8 languages; English when no preference is set).
+
+Install: **Plugins → Add plugin → local directory** of this package
+(`dsh-mcp-toggle`). Details in [docs/DETAIL.md](docs/DETAIL.md); русский
+краткий обзор — [README.ru.md](README.ru.md).
+
+Tests: `npm test` (pure projection logic + a host-side integration run on a
+fake cordis context; no network, no running DSH).
