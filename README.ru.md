@@ -37,8 +37,11 @@ Harness: галка **«Инструменты MCP»** в меню выбора 
 показать состояние). Текст результата локализован под язык интерфейса
 (8 языков; английский, если язык не выбран явно).
 
-Установка: **Plugins → Add plugin → локальная директория** этого пакета
-(`dsh-mcp-toggle`). Подробности — в [docs/DETAIL.md](docs/DETAIL.md);
+Установка: **Plugins → Add plugin** — вставь
+`https://github.com/mark99i/dsh-mcp-toggle`; либо во вкладке Discover
+(нужен plugin-market бандл) добавь индекс-источник
+`https://raw.githubusercontent.com/mark99i/dsh-mcp-toggle/main/market/index.json`
+и установи оттуда. Подробности — в [docs/DETAIL.md](docs/DETAIL.md);
 english summary — [README.md](README.md).
 
 Тесты: `npm test` (чистая логика проекции + интеграционный прогон host-части

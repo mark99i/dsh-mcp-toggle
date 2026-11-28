@@ -1,0 +1,61 @@
+{
+  "format": 1,
+  "title": {
+    "en": "mark99i plugins",
+    "ru": "Плагины mark99i"
+  },
+  "description": {
+    "en": "Community plugins for DeepSeek Harness by mark99i.",
+    "ru": "Плагины сообщества для DeepSeek Harness от mark99i."
+  },
+  "metadata": {
+    "categories": {},
+    "labels": {},
+    "sortKeys": {}
+  },
+  "plugins": [
+    {
+      "name": "dsh-mcp-toggle",
+      "title": {
+        "en": "MCP tools toggle",
+        "ru": "Переключатель инструментов MCP",
+        "zh": "MCP 工具开关"
+      },
+      "description": {
+        "en": "A per-session switch in the model menu and a /mcp-tools command that control whether MCP server tools are offered to the model. While off, mcp__ tool declarations leave the request and stop consuming prompt tokens. The default is derived from the session itself; an explicit choice is pinned to the chat and survives restarts. Every off→on transition injects the MCP usage guidance, every on→off transition a notice to ask the user to re-enable.",
+        "ru": "Персессионный переключатель в меню выбора модели и команда /mcp-tools, управляющие доступностью инструментов MCP-серверов для модели. Пока выключено, декларации mcp__-инструментов не попадают в запрос и не расходуют токены промпта. Значение по умолчанию выводится из сессии; явный выбор закрепляется за чатом и переживает перезапуски. Каждый переход выкл→вкл внедряет справку по MCP, вкл→выкл — пометку попросить пользователя включить обратно.",
+        "zh": "在模型菜单中添加按会话生效的开关及 /mcp-tools 命令，控制是否向模型提供 MCP 服务器工具。关闭时，mcp__ 工具声明不会进入模型请求，也不再消耗提示词 token。默认值由会话推导；显式选择固定于此会话并跨重启保留。每次由关到开注入 MCP 使用指引，由开到关注入请用户重新开启的提示。"
+      },
+      "icon": "https://raw.githubusercontent.com/mark99i/dsh-mcp-toggle/main/icon.svg",
+      "author": "Mark Smirnov",
+      "homepage": "https://github.com/mark99i/dsh-mcp-toggle",
+      "repository": {
+        "url": "https://github.com/mark99i/dsh-mcp-toggle"
+      },
+      "metadata": {
+        "keywords": [
+          "dsh",
+          "deepseek-harness",
+          "mcp",
+          "toggle",
+          "prompt-tokens",
+          "plugin"
+        ],
+        "labels": [],
+        "sortKeys": {}
+      },
+      "versions": [
+        {
+          "version": "1.0.0",
+          "publishTimestamp": 1793433600,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/mark99i/dsh-mcp-toggle",
+            "commit": "039dc417970b031856fad2f89720b9cfd2c8b33f"
+          },
+          "engines": {}
+        }
+      ]
+    }
+  ]
+}

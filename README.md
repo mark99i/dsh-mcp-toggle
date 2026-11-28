@@ -37,8 +37,11 @@ Command (root session only): `/mcp-tools on|off|toggle` (bare invocation
 prints the state). Result text is localized to the user's UI language
 (8 languages; English when no preference is set).
 
-Install: **Plugins → Add plugin → local directory** of this package
-(`dsh-mcp-toggle`). Details in [docs/DETAIL.md](docs/DETAIL.md); русский
+Install: **Plugins → Add plugin** and paste
+`https://github.com/mark99i/dsh-mcp-toggle` — or, in the Discover tab
+(requires the plugin-market bundle), add the index source
+`https://raw.githubusercontent.com/mark99i/dsh-mcp-toggle/main/market/index.json`
+and install from there. Details in [docs/DETAIL.md](docs/DETAIL.md); русский
 краткий обзор — [README.ru.md](README.ru.md).
 
 Tests: `npm test` (pure projection logic + a host-side integration run on a
