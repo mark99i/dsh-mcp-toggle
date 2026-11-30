@@ -1392,3 +1392,70 @@ test("host apply: a rebuilt agent scope recovers its MCP restriction on the next
 	}
 });
 
+
+test("host apply: a server pin resolves its group's reference file", async () => {
+	world = makeWorld();
+	const projections = projectionRegistry();
+	const root = makeAgent("s-lead14", makeSession("s-lead14"));
+	world.agents.set(root.id, root);
+	world.toolDefs.push({ name: "mcp__mark-pc__tool" }, { name: "mcp__srv__one" });
+	world.commit = (session, event) => projections.commit(session, event);
+	world.context = makeContext(projections);
+
+	const disposePlugin = await host.apply(world.context, {
+		referencePath: "",
+		groups: [
+			{ id: "vms", servers: ["srv"], leadGrantable: true, referencePath: "vms-handover.md" },
+			{ id: "real", servers: ["mark-pc"], leadGrantable: false, referencePath: "real-handover.md" },
+		],
+	});
+	try {
+		// A single-server pin (clicking the server row in the window) must
+		// still deliver the owning group's reference, not the empty global.
+		const on = await runCommand(projections, root, "s:mark-pc");
+		assert.equal(on.kind, "success");
+		assert.equal(root.injections.length, 1);
+		// The group's reference RESOLVED through the server pin (the test
+		// world has no such file, so the notice names it as unreadable —
+		// the empty-global fallback is what the bug produced instead).
+		assert.match(root.injections[0].content[0].text, /reference file \(real-handover\.md\)/);
+		assert.doesNotMatch(root.injections[0].content[0].text, /No MCP reference file is configured/);
+		// A group pin keeps working.
+		await runCommand(projections, root, "g:vms");
+		assert.match(root.injections[1].content[0].text, /reference file \(vms-handover\.md\)/);
+	} finally {
+		await disposePlugin();
+	}
+});
+
+test("host apply: a growth notice prefers the added servers' group reference", async () => {
+	world = makeWorld();
+	const projections = projectionRegistry();
+	const root = makeAgent("s-lead15", makeSession("s-lead15"));
+	world.agents.set(root.id, root);
+	world.toolDefs.push({ name: "mcp__mark-pc__tool" }, { name: "mcp__w10x64__tool" });
+	world.commit = (session, event) => projections.commit(session, event);
+	world.context = makeContext(projections);
+
+	const disposePlugin = await host.apply(world.context, {
+		referencePath: "",
+		groups: [
+			{ id: "vms", servers: ["w10x64"], leadGrantable: true, referencePath: "vms-handover.md" },
+			{ id: "real", servers: ["mark-pc"], leadGrantable: false, referencePath: "real-handover.md" },
+		],
+	});
+	try {
+		// Pin the real-machine server first, then grow by the VM server: the
+		// pin's first token is mark-pc, but the ADDED server is w10x64 — the
+		// growth notice must carry the vms reference, not real's.
+		await runCommand(projections, root, "s:mark-pc");
+		const grow = await runCommand(projections, root, "s:mark-pc,s:w10x64");
+		assert.equal(grow.kind, "success");
+		const notice = root.injections[root.injections.length - 1];
+		assert.match(notice.content[0].text, /Newly available: w10x64/);
+		assert.match(notice.content[0].text, /reference file \(vms-handover\.md\)/);
+		assert.doesNotMatch(notice.content[0].text, /real-handover\.md/);
+	} finally {
+		await disposePlugin();
+	}
+});

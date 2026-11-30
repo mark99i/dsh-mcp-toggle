@@ -465,12 +465,25 @@ export async function apply(ctx, config = {}) {
     return lines.join('\n')
   }
 
-  /** The reference file for one token list: the first group with its own, else the global. */
+  /**
+   * The reference file for one token list. Group tokens (g: or bare) take
+   * the first group with its own; a SERVER token takes the reference of the
+   * first configured group containing that server — the per-group reference
+   * describes how to work with the group's machines, so it applies however
+   * the pin names them. Falls back to the global setting.
+   */
   const referencePathFor = (tokens) => {
     for (const token of tokens) {
       const id = token.startsWith('g:') ? token.slice(2) : token
       const group = groupsById.get(id)
-      if (group !== undefined && group.referencePath !== '') return group.referencePath
+      if (group !== undefined) {
+        if (group.referencePath !== '') return group.referencePath
+        continue
+      }
+      const server = token.startsWith('s:') ? token.slice(2) : token
+      for (const candidate of groupsById.values()) {
+        if (candidate.referencePath !== '' && candidate.servers.includes(server)) return candidate.referencePath
+      }
     }
     return typeof config.referencePath === 'string' ? config.referencePath.trim() : ''
   }
@@ -862,7 +875,16 @@ export async function apply(ctx, config = {}) {
             // "Still available" lists what SURVIVED the change, so it never
             // duplicates the "Newly available" line.
             const kept = [...fromSet].filter((server) => toSet.has(server))
-            note = await injectChange(agent, { removed, added, remaining: kept, referencePath: referencePathFor(flip.to) })
+            // The growth notice's reference prefers the ADDED servers: the
+            // guidance the model needs is for what it just received, not for
+            // whatever happened to sort first in the pin. Falls back to the
+            // pin's own tokens when no added server's group has one.
+            note = await injectChange(agent, {
+              removed,
+              added,
+              remaining: kept,
+              referencePath: referencePathFor([...[...added].sort().map((server) => `s:${server}`), ...flip.to]),
+            })
             // Recovery covers the RESULTING set, not only the additions: a
             // server kept or re-pinned by this grant can still be sitting on
             // a dead manager instance (healthy ones are skipped by state).
