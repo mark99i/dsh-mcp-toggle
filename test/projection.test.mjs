@@ -1,197 +1,215 @@
-// Pure-logic tests for the mcpTools projection unit.
+// Pure-logic tests for the mcpTools projection unit (v3 token-set model).
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-	applyToggleEvent,
-	createMcpToggleProjection,
-	isMcpToolName,
-	normalizeCommandArgument,
 	COMMAND_NAME,
-	DISABLED_SOURCE_KIND,
-	REFERENCE_SOURCE_KIND,
+	CHANGE_SOURCE_KIND,
+	createMcpToggleProjection,
+	createToggleFold,
+	isMcpToolName,
+	parseCommandInput,
+	serverOfToolName,
 } from "../projection.js";
 
-const BASE = { sessionId: "session-1", inheritedEventCount: 0, mcpUsed: false };
+const BASE = { sessionId: "session-1", inheritedEventCount: 0, usedServers: [] };
+
+// A fake known-token set: group "w-latest" plus servers "srv" and "other",
+// with their explicit g:/s: forms.
+const KNOWN = new Set(["all", "w-latest", "srv", "other", "g:w-latest", "s:srv", "s:other"]);
+const fold = createToggleFold(() => KNOWN);
 
 const call = (name, seq = 0) => ({ type: "tool/call", seq, data: { turn: 1, step: 1, callId: "c1", name, arguments: "{}" } });
 const run = (args, seq = 0, commandId = "cmd-a-1") => ({ type: "command/run", seq, data: { commandId, name: COMMAND_NAME, args, source: "user" } });
 
-test("isMcpToolName matches only the mcp__ namespace", () => {
+test("isMcpToolName and serverOfToolName split the mcp__ namespace", () => {
 	assert.equal(isMcpToolName("mcp__w10x64__Shell"), true);
 	assert.equal(isMcpToolName("mcp__"), true);
 	assert.equal(isMcpToolName("bash"), false);
-	assert.equal(isMcpToolName("read_mcp_resource"), false);
 	assert.equal(isMcpToolName(undefined), false);
-	assert.equal(isMcpToolName(42), false);
+	assert.equal(serverOfToolName("mcp__w10x64__Shell"), "w10x64");
+	assert.equal(serverOfToolName("mcp__w10x64"), "w10x64");
+	assert.equal(serverOfToolName("bash"), undefined);
+	assert.equal(serverOfToolName("mcp__"), "");
 });
 
-test("normalizeCommandArgument trims, lowercases, and tolerates junk", () => {
-	assert.equal(normalizeCommandArgument(" On "), "on");
-	assert.equal(normalizeCommandArgument("OFF"), "off");
-	assert.equal(normalizeCommandArgument(undefined), "");
-	assert.equal(normalizeCommandArgument(7), "");
+test("parseCommandInput: legacy keywords case-insensitive, tokens keep case", () => {
+	assert.deepEqual(parseCommandInput(""), { kind: "status" });
+	assert.deepEqual(parseCommandInput("   "), { kind: "status" });
+	assert.deepEqual(parseCommandInput(" On "), { kind: "set", tokens: ["all"] });
+	assert.deepEqual(parseCommandInput("OFF"), { kind: "set", tokens: [] });
+	assert.deepEqual(parseCommandInput("Toggle"), { kind: "toggle" });
+	// Token lists: trimmed, deduped, sorted; case preserved; empty tokens drop.
+	assert.deepEqual(parseCommandInput("W-Latest, srv ,srv,, other"), { kind: "set", tokens: ["W-Latest", "other", "srv"] });
+	// Explicit g:/s: prefixes name groups and servers; other prefixes or
+	// stray characters are invalid arguments.
+	assert.deepEqual(parseCommandInput("g:w-latest,s:srv"), { kind: "set", tokens: ["g:w-latest", "s:srv"] });
+	assert.deepEqual(parseCommandInput("s:srv, srv"), { kind: "set", tokens: ["s:srv", "srv"] });
+	assert.deepEqual(parseCommandInput("x:w-latest"), { kind: "invalid", argument: "x:w-latest" });
+	assert.deepEqual(parseCommandInput("g:"), { kind: "invalid", argument: "g:" });
+	assert.deepEqual(parseCommandInput(",,,"), { kind: "invalid", argument: ",,," });
+	assert.deepEqual(parseCommandInput(undefined), { kind: "status" });
 });
 
-test("a tool/call with an mcp__ name marks the session as used", () => {
-	const next = applyToggleEvent(BASE, call("mcp__w10x64__Click"));
-	assert.deepEqual(next, { sessionId: "session-1", inheritedEventCount: 0, mcpUsed: true });
+test("a tool/call with an mcp__ name records the server", () => {
+	const next = fold(BASE, call("mcp__w10x64__Click"));
+	assert.deepEqual(next, { sessionId: "session-1", inheritedEventCount: 0, usedServers: ["w10x64"] });
 	assert.notEqual(next, BASE);
 });
 
 test("a non-mcp tool/call keeps the same state reference", () => {
-	assert.equal(applyToggleEvent(BASE, call("bash")), BASE);
-	assert.equal(applyToggleEvent(BASE, call("read_mcp_resource")), BASE);
+	assert.equal(fold(BASE, call("bash")), BASE);
+	assert.equal(fold(BASE, call("read_mcp_resource")), BASE);
 });
 
 test("programmatic ptc dispatches with mcp__ names also count", () => {
 	const event = { type: "tool/ptc-dispatch", seq: 0, data: { rootCallId: "r", parentCallId: "p", subCallId: "s", name: "mcp__srv__tool", arguments: "null" } };
-	assert.deepEqual(applyToggleEvent(BASE, event), { sessionId: "session-1", inheritedEventCount: 0, mcpUsed: true });
+	assert.deepEqual(fold(BASE, event), { sessionId: "session-1", inheritedEventCount: 0, usedServers: ["srv"] });
 });
 
-test("once used, later calls do not allocate a new state", () => {
-	const used = { ...BASE, mcpUsed: true };
-	assert.equal(applyToggleEvent(used, call("mcp__srv__tool")), used);
+test("usage accumulates distinct servers, sorted; repeats allocate nothing", () => {
+	let state = fold(BASE, call("mcp__other__two"));
+	state = fold(state, call("mcp__srv__one"));
+	assert.deepEqual(state.usedServers, ["other", "srv"]);
+	assert.equal(fold(state, call("mcp__srv__one")), state);
 });
 
 test("unrelated events keep the same state reference", () => {
-	assert.equal(applyToggleEvent(BASE, { type: "user/message", data: {} }), BASE);
-	assert.equal(applyToggleEvent(BASE, { type: "turn/start", data: { turn: 1 } }), BASE);
-	assert.equal(applyToggleEvent(BASE, { type: "tool/result", data: {} }), BASE);
-	assert.equal(applyToggleEvent(BASE, { type: "command/done", seq: 3, data: { commandId: "x" } }), BASE);
-	assert.equal(applyToggleEvent(BASE, { type: "agent/inbox/spliced", seq: 4, data: { target: "next-turn", start: 0, inserted: [] } }), BASE);
+	assert.equal(fold(BASE, { type: "user/message", data: {} }), BASE);
+	assert.equal(fold(BASE, { type: "turn/start", data: { turn: 1 } }), BASE);
+	assert.equal(fold(BASE, { type: "tool/result", data: {} }), BASE);
+	assert.equal(fold(BASE, { type: "command/done", seq: 3, data: { commandId: "x" } }), BASE);
 });
 
-test("a malformed or absent name never throws and stays unused", () => {
-	assert.equal(applyToggleEvent(BASE, { type: "tool/call", data: {} }), BASE);
-	assert.equal(applyToggleEvent(BASE, { type: "tool/call", data: { name: ["mcp__x"] } }), BASE);
-	assert.equal(applyToggleEvent(BASE, { type: "tool/call" }), BASE);
+test("legacy arguments map onto the token model: on/off/toggle", () => {
+	const on = fold(BASE, run("on"));
+	assert.deepEqual(on.selection, ["all"]);
+	assert.deepEqual(on.flip, { from: null, to: ["all"], commandId: "cmd-a-1" });
+	const off = fold(on, run("off", 1, "cmd-a-2"));
+	assert.deepEqual(off.selection, []);
+	assert.deepEqual(off.flip, { from: ["all"], to: [], commandId: "cmd-a-2" });
+	// Toggle flips between [] and ['all'] based on the previous pin or usage.
+	const toggled = fold(off, run("toggle", 2, "cmd-a-3"));
+	assert.deepEqual(toggled.selection, ["all"]);
+	const usedBase = { ...BASE, usedServers: ["srv"] };
+	const toggledFromUsage = fold(usedBase, run("toggle", 1, "cmd-b-1"));
+	assert.deepEqual(toggledFromUsage.selection, []);
 });
 
-test("command/run of this command pins on and off, recording the flip", () => {
-	const on = applyToggleEvent(BASE, run(" on ", 1, "cmd-a-1"));
-	assert.deepEqual(on, { sessionId: "session-1", inheritedEventCount: 0, mcpUsed: false, selection: true, flip: { to: true, commandId: "cmd-a-1" } });
-	const off = applyToggleEvent(on, run("off", 2, "cmd-a-2"));
-	assert.deepEqual(off, { sessionId: "session-1", inheritedEventCount: 0, mcpUsed: false, selection: false, flip: { to: false, commandId: "cmd-a-2" } });
-	// Repeating the same value allocates nothing and flips nothing.
-	assert.equal(applyToggleEvent(off, run("off", 3, "cmd-a-3")), off);
+test("status and invalid invocations record no pin", () => {
+	assert.equal(fold(BASE, run("")), BASE);
+	assert.equal(fold(BASE, run(",,,", 1)), BASE);
+	assert.equal(fold(BASE, { type: "command/run", seq: 1, data: { commandId: "x", name: "other-command", args: "on" } }), BASE);
 });
 
-test("command/run of other commands records nothing", () => {
-	assert.equal(applyToggleEvent(BASE, { type: "command/run", seq: 1, data: { commandId: "x", name: "permission", args: "auto" } }), BASE);
-	assert.equal(applyToggleEvent(BASE, { type: "command/run", seq: 1, data: {} }), BASE);
+test("explicit g:/s: tokens pin like bare ones", () => {
+	const pinned = fold(BASE, run("g:w-latest,s:srv", 0, "cmd-g-1"));
+	assert.deepEqual(pinned.selection, ["g:w-latest", "s:srv"]);
+	// Unknown prefixed forms drop like unknown bare tokens.
+	const cased = fold(BASE, run("g:ghost", 0, "cmd-g-2"));
+	assert.equal(cased, BASE);
 });
 
-test("status and invalid arguments record no selection", () => {
-	assert.equal(applyToggleEvent(BASE, run("", 1)), BASE);
-	assert.equal(applyToggleEvent(BASE, run("maybe", 1)), BASE);
+test("token lists pin as sorted deduped selections; unknown tokens drop", () => {
+	const pinned = fold(BASE, run("w-latest, srv ,srv,, other", 0, "cmd-c-1"));
+	assert.deepEqual(pinned.selection, ["other", "srv", "w-latest"]);
+	assert.deepEqual(pinned.flip, { from: null, to: ["other", "srv", "w-latest"], commandId: "cmd-c-1" });
+	// Partially unknown: only the known tokens pin. Matching is
+	// case-sensitive — a differently-cased group id is simply unknown.
+	const partial = fold(BASE, run("srv, ghost", 0, "cmd-c-2"));
+	assert.deepEqual(partial.selection, ["srv"]);
+	const cased = fold(BASE, run("W-Latest, srv", 0, "cmd-c-4"));
+	assert.deepEqual(cased.selection, ["srv"]);
+	// All unknown: the event is ignored entirely (a typo never unpins).
+	const untouched = fold(BASE, run("ghost, phantom", 0, "cmd-c-3"));
+	assert.equal(untouched, BASE);
 });
 
-test("toggle flips the effective value and records every flip", () => {
-	// No selection, unused → toggle selects ON (an off→on transition).
-	const first = applyToggleEvent(BASE, run("toggle", 1, "cmd-t-1"));
-	assert.deepEqual(first.selection, true);
-	assert.deepEqual(first.flip, { to: true, commandId: "cmd-t-1" });
-	// Toggling again pins OFF explicitly (an on→off transition).
-	const back = applyToggleEvent(first, run("toggle", 2, "cmd-t-2"));
-	assert.deepEqual(back.selection, false);
-	assert.deepEqual(back.flip, { to: false, commandId: "cmd-t-2" });
+test("repeating the same pinned tokens is a no-op", () => {
+	const pinned = fold(BASE, run("srv, other", 0, "cmd-d-1"));
+	assert.equal(fold(pinned, run("other, srv", 1, "cmd-d-2")), pinned);
+	assert.equal(pinned.flip.commandId, "cmd-d-1", "the older flip stays");
 });
 
-test("enabling an already-on session pins the value but records no flip", () => {
-	// Usage-derived default ON: an explicit `on` changes nothing effective.
-	const used = { ...BASE, mcpUsed: true };
-	const pinned = applyToggleEvent(used, run("on", 1, "cmd-n-1"));
-	assert.deepEqual(pinned, { sessionId: "session-1", inheritedEventCount: 0, mcpUsed: true, selection: true });
-	// Disabling that session IS an on→off transition and flips.
-	const off = applyToggleEvent(pinned, run("off", 2, "cmd-n-2"));
-	assert.deepEqual(off.flip, { to: false, commandId: "cmd-n-2" });
+test("a forked-in prefix is ignored", () => {
+	const state = { ...BASE, inheritedEventCount: 2 };
+	assert.equal(fold(state, run("on", 1)), state);
+	const after = fold(state, run("on", 2, "cmd-e-1"));
+	assert.deepEqual(after.selection, ["all"]);
 });
 
-test("disabling an already-off session pins the value but records no flip", () => {
-	// Default OFF (unused, unselected): an explicit `off` changes nothing effective.
-	const pinned = applyToggleEvent(BASE, run("off", 1, "cmd-f-1"));
-	assert.deepEqual(pinned, { sessionId: "session-1", inheritedEventCount: 0, mcpUsed: false, selection: false });
-	assert.equal(pinned.flip, undefined);
+test("a flip without a usable commandId keeps the previous flip", () => {
+	const pinned = fold(BASE, run("srv", 0, "cmd-f-1"));
+	const noId = fold(pinned, { type: "command/run", seq: 1, data: { name: COMMAND_NAME, args: "other" } });
+	assert.deepEqual(noId.selection, ["other"]);
+	assert.deepEqual(noId.flip, { from: null, to: ["srv"], commandId: "cmd-f-1" });
 });
 
-test("a flip without a usable command id is not recorded", () => {
-	const event = { type: "command/run", seq: 1, data: { name: COMMAND_NAME, args: "on", source: "user" } };
-	const next = applyToggleEvent(BASE, event);
-	assert.equal(next.selection, true);
-	assert.equal(next.flip, undefined);
-});
-
-test("events below the inherited prefix are ignored for selections and flips", () => {
-	const fork = { sessionId: "s-fork", inheritedEventCount: 3, mcpUsed: false };
-	assert.equal(applyToggleEvent(fork, run("off", 0, "cmd-p-0")), fork);
-	assert.equal(applyToggleEvent(fork, run("on", 2, "cmd-p-2")), fork);
-	const own = applyToggleEvent(fork, run("on", 3, "cmd-o-3"));
-	assert.equal(own.selection, true);
-	assert.deepEqual(own.flip, { to: true, commandId: "cmd-o-3" });
-});
-
-test("projection init reads the session header id and inherited prefix", () => {
-	const projection = createMcpToggleProjection(() => true);
-	assert.deepEqual(projection.init({ id: "session-9", version: 4, createdAt: 0 }, 4), { sessionId: "session-9", inheritedEventCount: 4, mcpUsed: false });
-	assert.deepEqual(projection.init({ id: "session-9", version: 4, createdAt: 0 }), { sessionId: "session-9", inheritedEventCount: 0, mcpUsed: false });
-});
-
-test("view reports the pinned selection, else the tree default, with reference stability", () => {
-	let treeUsed = false;
-	const seen = [];
-	const projection = createMcpToggleProjection((sessionId) => {
-		seen.push(sessionId);
-		return treeUsed;
+test("view reports per-server availability, raw tokens, and groups", () => {
+	const host = {
+		knownTokens: () => new Set(["all", "w-latest", "srv", "other"]),
+		resolveTokens: (tokens) => new Set(tokens.flatMap((token) => (token === "all" ? ["srv", "other"] : token === "w-latest" ? ["srv"] : [token]))),
+		usedServersInTree: () => new Set(["srv"]),
+		liveServerNames: () => new Set(["srv", "other"]),
+		groups: () => [{ id: "w-latest", servers: ["srv"] }],
+	};
+	const definition = createMcpToggleProjection(host);
+	const state = definition.init({ id: "session-1" });
+	assert.deepEqual(definition.wire.view(state), {
+		servers: { other: false, srv: true },
+		used: [],
+		groups: [{ id: "w-latest", servers: ["srv"] }],
 	});
-
-	// Default: no selection → tree default.
-	const first = projection.wire.view({ ...BASE });
-	assert.deepEqual(first, { available: false, used: false });
-	assert.equal(projection.wire.view({ ...BASE }), first);
-
-	// A pinned selection wins over the tree default.
-	const pinned = projection.wire.view({ ...BASE, selection: true });
-	assert.deepEqual(pinned, { available: true, used: false });
-	assert.notEqual(pinned, first);
-
-	// The tree default flips when usage appears (view recompute reads it live).
-	treeUsed = true;
-	const flipped = projection.wire.view({ ...BASE });
-	assert.deepEqual(flipped, { available: true, used: false });
-	assert.notEqual(flipped, first);
-
-	// Another session gets its own cached reference.
-	const other = projection.wire.view({ sessionId: "session-2", inheritedEventCount: 0, mcpUsed: true });
-	assert.deepEqual(other, { available: true, used: true });
-	assert.notEqual(other, flipped);
-	assert.deepEqual(seen, ["session-1", "session-1", "session-1", "session-2"], "a pinned selection skips the tree default read");
+	const pinned = definition.apply(state, run("w-latest, ghost", 0, "cmd-v-1"));
+	assert.deepEqual(definition.wire.view(pinned), {
+		servers: { other: false, srv: true },
+		used: [],
+		tokens: ["w-latest"],
+		groups: [{ id: "w-latest", servers: ["srv"] }],
+	});
+	// Reference stability: the same inputs return the same view object.
+	assert.equal(definition.wire.view(pinned), definition.wire.view(pinned));
 });
 
-test("wire view passes the declared view schema", () => {
-	const projection = createMcpToggleProjection(() => false);
-	const view = projection.wire.view({ ...BASE });
-	assert.deepEqual(projection.wire.viewSchema.parse(view), { available: false, used: false });
-	assert.throws(() => projection.wire.viewSchema.parse({ available: "yes", used: false }));
+test("state and view schemas validate persisted state strictly", async () => {
+	const { z } = await import("zod");
+	const host = {
+		knownTokens: () => new Set(["all"]),
+		resolveTokens: () => new Set(),
+		usedServersInTree: () => new Set(),
+		liveServerNames: () => new Set(),
+		groups: () => [],
+	};
+	const definition = createMcpToggleProjection(host);
+	const state = definition.apply(definition.init({ id: "s" }), run("on", 0, "cmd-s-1"));
+	definition.stateSchema.parse(state);
+	definition.wire.viewSchema.parse(definition.wire.view(state));
+	assert.equal(definition.stateVersion, 3);
+	assert.equal(CHANGE_SOURCE_KIND, "mcp-toggle/change");
+	assert.throws(() => definition.stateSchema.parse({ ...state, selection: true }));
+	assert.throws(() => definition.stateSchema.parse({ ...state, extra: 1 }));
 });
 
-test("state schema validates persisted state strictly", () => {
-	const projection = createMcpToggleProjection(() => true);
-	assert.deepEqual(
-		projection.stateSchema.parse({ sessionId: "s", inheritedEventCount: 0, mcpUsed: false }),
-		{ sessionId: "s", inheritedEventCount: 0, mcpUsed: false },
-	);
-	assert.deepEqual(
-		projection.stateSchema.parse({ sessionId: "s", inheritedEventCount: 2, mcpUsed: true, selection: false }),
-		{ sessionId: "s", inheritedEventCount: 2, mcpUsed: true, selection: false },
-	);
-	assert.deepEqual(
-		projection.stateSchema.parse({ sessionId: "s", inheritedEventCount: 0, mcpUsed: false, selection: true, flip: { to: true, commandId: "cmd-x-1" } }),
-		{ sessionId: "s", inheritedEventCount: 0, mcpUsed: false, selection: true, flip: { to: true, commandId: "cmd-x-1" } },
-	);
-	assert.throws(() => projection.stateSchema.parse({ sessionId: "s", inheritedEventCount: 0, mcpUsed: false, extra: 1 }));
-	assert.throws(() => projection.stateSchema.parse({ sessionId: "", inheritedEventCount: 0, mcpUsed: false }));
-	assert.throws(() => projection.stateSchema.parse({ sessionId: "s", inheritedEventCount: -1, mcpUsed: false }));
-	assert.throws(() => projection.stateSchema.parse({ sessionId: "s", inheritedEventCount: 0, mcpUsed: false, flip: { to: true } }));
-	assert.throws(() => projection.stateSchema.parse({ sessionId: "s", inheritedEventCount: 0, mcpUsed: false, flip: { to: true, commandId: "" } }));
-	assert.throws(() => projection.stateSchema.parse({ sessionId: "s", inheritedEventCount: 0 }));
+test("view carries manager-fleet runtime states for dead marking", async () => {
+	let states = new Map([["srv", "reconnecting"], ["gone", "closed"]]);
+	const host = {
+		knownTokens: () => new Set(["all", "srv", "gone", "ok"]),
+		resolveTokens: (tokens) => new Set(tokens.filter((token) => token !== "all")),
+		usedServersInTree: () => new Set(),
+		liveServerNames: () => new Set(["srv", "gone", "ok"]),
+		serverStates: () => states,
+		groups: () => [],
+	};
+	const definition = createMcpToggleProjection(host);
+	const state = definition.init({ id: "s-states" });
+	assert.deepEqual(definition.wire.view(state), {
+		servers: { gone: false, ok: false, srv: false },
+		used: [],
+		states: { srv: "reconnecting", gone: "closed" },
+	});
+	// A state change invalidates the single-slot cache; names without a
+	// fleet state stay unmarked.
+	states = new Map([["srv", "connected"], ["ok", "waiting-credentials"]]);
+	const next = definition.wire.view(definition.apply(state, run("on", 0, "cmd-st-1")));
+	assert.deepEqual(next.states, { ok: "waiting-credentials", srv: "connected" });
+	definition.wire.viewSchema.parse(next);
 });

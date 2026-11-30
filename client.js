@@ -1,447 +1,498 @@
 /**
  * dsh-mcp-toggle browser module.
  *
- * Registers the MCP tools switch into the model/reasoning menu
- * (`conversation.input.model.options`), next to the Agent Teams switch.
- * Reading state goes through the session projection wire view
- * (`useProjection('mcpTools')`); writing goes through the stock client
- * commands Remote (`ctx.remote.commands.execute`) running the host-side
- * `/mcp-tools` command registered by this plugin's host entry.
+ * Two entry points to one host command:
  *
- * Controls are self-contained copies of the host's native patterns (the
- * model-menu switch row, the ghost info button, and the tooltip popover),
+ * - A cell in the model/reasoning menu (next to the Agent Teams switch):
+ *   "MCP tools: <current> ▸" opens a SEPARATE anchored window (the same
+ *   material the shell's own menus use: CSS anchor positioning, portal,
+ *   elevation surface, position-try fallbacks) listing All, Off, every
+ *   configured group, and every single server as MULTI-SELECT rows —
+ *   checks accumulate (a group row adds its servers, a server row adds
+ *   itself), partial group coverage shows a dash, All/Off are macros.
+ * - The shell's native popupSelect decoration on the bare `/mcp-tools`
+ *   invocation (single-pick with search, for quick changes).
+ *
+ * Both settle through the stock command (`/mcp-tools <tokens>`), so the
+ * durable pin, the guidance injections, and the localized result text all
+ * reuse the host implementation; combined sets also stay available
+ * through the argued command. Rows read the `mcpTools` projection view.
+ *
+ * Controls are self-contained copies of the host's native patterns,
  * per DSH client plugin practices: no harness Client package is imported
- * as a module; markup, CSS, and behavior are copied from the compiled host
+ * as a module; markup, CSS, and icon paths are copied from the host
  * controls and renamed under this plugin's prefix, keeping only
- * `--dsw-alias-*` theme-token references.
+ * `--dsw-alias-*` / `--dsw-*` design-token references.
  */
 window.__ModuleLoader__.load({
   id: 'dsh-mcp-toggle',
   factory(require) {
     const React = require('react')
-    const ReactDOM = require('react-dom')
-    const { useState, useRef, useEffect, cloneElement } = React
+    const { useState, useRef, useEffect } = React
     const h = React.createElement
-    const Fragment = React.Fragment
 
     const NS = 'mcp-toggle'
     const PROJECTION_KEY = 'mcpTools'
+    const ANCHOR_NAME = '--dsh-mcp-toggle-anchor'
 
     const dictionaries = {
       en: {
         label: 'MCP tools',
-        infoLabel: 'About MCP tools',
-        description: 'While off, MCP server tools stay out of the model request and stop consuming prompt tokens. The default is on when this session has already used MCP tools. Your choice is pinned to this chat.',
+        all: 'All',
+        off: 'Off',
+        allDetail: 'Every MCP server',
+        groupsHeading: 'Groups',
+        serversHeading: 'Servers',
+        'search.placeholder': 'Search MCP servers…',
+        'search.empty': 'No MCP servers are connected.',
+        'search.noResults': 'No matching rows.',
+        dead: 'Offline — reconnects when access is granted',
         failed: 'Could not change the MCP tools setting. Try again: {message}',
       },
       ru: {
         label: 'Инструменты MCP',
-        infoLabel: 'Об инструментах MCP',
-        description: 'Пока выключено, инструменты MCP-серверов не попадают в запрос к модели и не расходуют токены промпта. По умолчанию включено, если в этой сессии уже использовались инструменты MCP. Ваш выбор закрепляется за этим чатом.',
+        all: 'Все',
+        off: 'Выключено',
+        allDetail: 'Все MCP-серверы',
+        groupsHeading: 'Группы',
+        serversHeading: 'Серверы',
+        'search.placeholder': 'Поиск MCP-серверов…',
+        'search.empty': 'MCP-серверы не подключены.',
+        'search.noResults': 'Нет подходящих строк.',
+        dead: 'Недоступен — переподключится при выдаче доступа',
         failed: 'Не удалось изменить настройку инструментов MCP. Повторите попытку: {message}',
       },
       zh: {
         label: 'MCP 工具',
-        infoLabel: '关于 MCP 工具',
-        description: '关闭时，MCP 服务器的工具不会进入模型请求，也不再消耗提示词 token。本会话已使用过 MCP 工具时默认开启。你的选择会固定在此会话。',
+        all: '全部',
+        off: '关闭',
+        allDetail: '所有 MCP 服务器',
+        groupsHeading: '分组',
+        serversHeading: '服务器',
+        'search.placeholder': '搜索 MCP 服务器…',
+        'search.empty': '未连接 MCP 服务器。',
+        'search.noResults': '没有匹配的行。',
+        dead: '离线 — 授权后将重新连接',
         failed: '无法更改 MCP 工具设置，请重试：{message}',
       },
       de: {
         label: 'MCP-Tools',
-        infoLabel: 'Info zu MCP-Tools',
-        description: 'Ausgeschaltet bleiben MCP-Server-Werkzeuge außerhalb der Modellanfrage und verbrauchen keine Prompt-Tokens. Standardmäßig aktiv, wenn diese Sitzung bereits MCP-Tools verwendet hat. Ihre Wahl ist an diesen Chat gebunden.',
+        all: 'Alle',
+        off: 'Aus',
+        allDetail: 'Alle MCP-Server',
+        groupsHeading: 'Gruppen',
+        serversHeading: 'Server',
+        'search.placeholder': 'MCP-Server suchen…',
+        'search.empty': 'Keine MCP-Server verbunden.',
+        'search.noResults': 'Keine passenden Zeilen.',
+        dead: 'Offline — verbindet sich bei Berechtigung neu',
         failed: 'Die MCP-Tools-Einstellung konnte nicht geändert werden. Erneut versuchen: {message}',
       },
       es: {
         label: 'Herramientas MCP',
-        infoLabel: 'Acerca de las herramientas MCP',
-        description: 'Mientras estén desactivadas, las herramientas de los servidores MCP quedan fuera de la solicitud del modelo y dejan de consumir tokens del prompt. Por defecto están activadas si esta sesión ya usó herramientas MCP. Tu elección queda fijada a este chat.',
+        all: 'Todas',
+        off: 'Apagado',
+        allDetail: 'Todos los servidores MCP',
+        groupsHeading: 'Grupos',
+        serversHeading: 'Servidores',
+        'search.placeholder': 'Buscar servidores MCP…',
+        'search.empty': 'No hay servidores MCP conectados.',
+        'search.noResults': 'No hay filas coincidentes.',
+        dead: 'Sin conexión — se reconecta al conceder acceso',
         failed: 'No se pudo cambiar la configuración de herramientas MCP. Inténtalo de nuevo: {message}',
       },
       fr: {
         label: 'Outils MCP',
-        infoLabel: 'À propos des outils MCP',
-        description: 'Désactivés, les outils des serveurs MCP restent hors de la requête du modèle et ne consomment plus de tokens de prompt. Activés par défaut si cette session a déjà utilisé des outils MCP. Votre choix reste épinglé à cette conversation.',
-        failed: 'Impossible de modifier le réglage des outils MCP. Réessayez : {message}',
+        all: 'Tout',
+        off: 'Désactivé',
+        allDetail: 'Tous les serveurs MCP',
+        groupsHeading: 'Groupes',
+        serversHeading: 'Serveurs',
+        'search.placeholder': 'Rechercher des serveurs MCP…',
+        'search.empty': 'Aucun serveur MCP connecté.',
+        'search.noResults': 'Aucune ligne correspondante.',
+        dead: 'Hors ligne — se reconnecte à l’attribution de l’accès',
+        failed: 'Impossible de modifier le paramètre des outils MCP. Réessayer : {message}',
       },
       ja: {
         label: 'MCP ツール',
-        infoLabel: 'MCP ツールについて',
-        description: 'オフの間、MCP サーバーのツールはモデルリクエストに含まれず、プロンプトトークンを消費しません。このセッションで MCP ツールを既に使用している場合は既定でオンになります。選択はこのチャットに固定されます。',
-        failed: 'MCP ツール設定を変更できませんでした。再試行してください: {message}',
+        all: 'すべて',
+        off: 'オフ',
+        allDetail: 'すべての MCP サーバー',
+        groupsHeading: 'グループ',
+        serversHeading: 'サーバー',
+        'search.placeholder': 'MCP サーバーを検索…',
+        'search.empty': 'MCP サーバーが接続されていません。',
+        'search.noResults': '一致する行がありません。',
+        dead: 'オフライン — 付与時に再接続します',
+        failed: 'MCP ツール設定を変更できませんでした。再試行してください：{message}',
       },
       pt: {
         label: 'Ferramentas MCP',
-        infoLabel: 'Sobre as ferramentas MCP',
-        description: 'Enquanto desativadas, as ferramentas dos servidores MCP ficam fora da solicitação do modelo e deixam de consumir tokens do prompt. Ativadas por padrão se esta sessão já usou ferramentas MCP. Sua escolha fica fixada nesta conversa.',
+        all: 'Tudo',
+        off: 'Desligado',
+        allDetail: 'Todos os servidores MCP',
+        groupsHeading: 'Grupos',
+        serversHeading: 'Servidores',
+        'search.placeholder': 'Pesquisar servidores MCP…',
+        'search.empty': 'Nenhum servidor MCP conectado.',
+        'search.noResults': 'Nenhuma linha correspondente.',
+        dead: 'Desconectado — reconecta ao conceder acesso',
         failed: 'Não foi possível alterar a configuração das ferramentas MCP. Tente novamente: {message}',
       },
     }
 
+    /** Host icon copies (16×16 outline set). */
+    const CheckIcon = () =>
+      h('svg', { viewBox: '0 0 16 16', width: 14, height: 14, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' },
+        h('path', { d: 'M2.25 8.5L5.49732 11.7473C5.90519 12.1552 6.57263 12.1344 6.95426 11.7018L13.75 4' }))
+    const DashIcon = () =>
+      h('svg', { viewBox: '0 0 16 16', width: 14, height: 14, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' },
+        h('path', { d: 'M3 8h10' }))
+    const ChevronRightIcon = ({ className }) =>
+      h('svg', { viewBox: '0 0 16 16', width: 12, height: 12, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true', className },
+        h('path', { d: 'M6 12L9.29289 8.70711C9.68342 8.31658 9.68342 7.68342 9.29289 7.29289L6 4' }))
+
+    /**
+     * Styles copied from the host's model-menu cells, model option rows,
+     * and the Menu primitive's anchored portal surface, renamed under this
+     * plugin's prefix; only design tokens are referenced.
+     */
     const CSS = `
-.dsh-mcp-toggle-row{position:relative;display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:34px;padding:0 8px;border-radius:var(--dsw-radius-md);color:var(--dsw-alias-label-primary);font-size:13px;line-height:20px}
-.dsh-mcp-toggle-label{display:inline-flex;align-items:center;gap:4px;min-width:0}
-.dsh-mcp-toggle-switch{box-sizing:border-box;position:relative;flex:0 0 auto;width:36px;height:20px;padding:2px;border:0;border-radius:999px;corner-shape:round;background:var(--dsw-alias-border-l3);cursor:pointer}
-.dsh-mcp-toggle-row .dsh-mcp-toggle-switch{position:static}
-.dsh-mcp-toggle-switch[aria-checked=true]{background:var(--dsw-alias-brand-primary)}
-.dsh-mcp-toggle-switch:disabled{cursor:default;opacity:.5}
-.dsh-mcp-toggle-switch:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
-.dsh-mcp-toggle-thumb{display:block;width:16px;height:16px;border-radius:50%;corner-shape:round;background:var(--dsw-alias-label-primary-foreground);transition:transform .12s ease}
-.dsh-mcp-toggle-switch[aria-checked=false] .dsh-mcp-toggle-thumb{background:var(--dsw-alias-switch-thumb)}
-.dsh-mcp-toggle-switch[aria-checked=true] .dsh-mcp-toggle-thumb{transform:translate(16px)}
-.dsh-mcp-toggle-switch::after{content:"";border-radius:var(--dsw-radius-md);position:absolute;inset:0}
-.dsh-mcp-toggle-row:has(.dsh-mcp-toggle-switch:focus-visible){background:var(--dsw-alias-interactive-bg-hover)}
-.dsh-mcp-toggle-row:has(.dsh-mcp-toggle-switch:not(:disabled)):hover{background:var(--dsw-alias-interactive-bg-hover)}
-.dsh-mcp-toggle-info{box-sizing:border-box;position:relative;z-index:1;flex:none;display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;padding:0;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-caption);cursor:pointer;-webkit-app-region:no-drag}
-.dsh-mcp-toggle-info:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
-.dsh-mcp-toggle-info:active:not(:disabled){background:var(--dsw-alias-interactive-bg-active)}
-.dsh-mcp-toggle-info:focus-visible{outline:1px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:1px}
-.dsh-mcp-toggle-bubble{display:inline-flex;align-items:safe center;gap:8px;position:fixed;z-index:100;width:max-content;box-sizing:border-box;max-width:min(50vw,calc(100vw - 24px));max-height:calc(100vh - 24px);overflow:auto;padding:3px 7px;border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-tooltip-bg);color:var(--dsw-alias-tooltip-label);font-size:13px;line-height:20px;white-space:pre-line;overflow-wrap:break-word;pointer-events:none;animation:dsh-mcp-toggle-tooltip-in 150ms var(--ds-ease-in-out);-webkit-app-region:no-drag}
-.dsh-mcp-toggle-bubble[data-portal]{z-index:1100}
-.dsh-mcp-toggle-bubble[data-pinned]{pointer-events:auto}
-.dsh-mcp-toggle-bubble[data-side=right],.dsh-mcp-toggle-bubble[data-side=left]{transform:translateY(-50%)}
-.dsh-mcp-toggle-bubble[data-side=bottom]{transform:translate(-50%)}
-.dsh-mcp-toggle-bubble[data-side=top]{transform:translate(-50%,-100%)}
-.dsh-mcp-toggle-bubble[data-side=bottom][data-align=end]{transform:translate(-100%)}
-.dsh-mcp-toggle-bubble[data-side=top][data-align=end]{transform:translate(-100%,-100%)}
-@keyframes dsh-mcp-toggle-tooltip-in{0%{opacity:0}}
-@media (prefers-reduced-motion:reduce){.dsh-mcp-toggle-bubble{animation:none}}
-.dsh-mcp-toggle-bubble-label{min-width:0}
+.dsh-mcp-toggle-cell{box-sizing:border-box;display:flex;align-items:center;gap:6px;width:auto;min-width:100%;height:34px;padding:0 8px;border:none;border-radius:var(--dsw-radius-md);background:transparent;color:var(--dsw-alias-label-primary);font-size:13px;line-height:20px;text-align:left;cursor:pointer;outline:none;anchor-name:${ANCHOR_NAME}}
+.dsh-mcp-toggle-cell:focus-visible{background:var(--dsw-alias-interactive-bg-hover)}
+@media (hover:hover){.dsh-mcp-toggle-cell:hover{background:var(--dsw-alias-interactive-bg-hover)}}
+.dsh-mcp-toggle-cell:disabled{cursor:default;opacity:.5}
+.dsh-mcp-toggle-cell-label{flex:0 0 auto;white-space:nowrap}
+.dsh-mcp-toggle-cell-value{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-secondary)}
+.dsh-mcp-toggle-cell-chevron{flex:0 0 auto;width:12px;height:12px;color:var(--dsw-alias-menu-icon,var(--dsw-alias-label-tertiary))}
+.dsh-mcp-toggle-surface{--dsh-mcp-toggle-window-top:max(12px,var(--dsh-frame-overlay-top,12px));position:fixed;position-anchor:${ANCHOR_NAME};top:max(var(--dsh-mcp-toggle-window-top),calc(anchor(bottom) + 4px));bottom:12px;left:max(12px,anchor(left));right:12px;justify-self:start;align-self:start;margin:0;width:max-content;height:fit-content;min-width:min(240px,calc(100vw - 24px));max-width:min(420px,calc(100vw - 24px));max-height:min(360px,calc(100dvh - 96px));z-index:1150;box-sizing:border-box;display:flex;flex-direction:column;padding:4px;border:0;border-radius:var(--dsw-radius-lg);background:var(--dsw-menu-surface-fill);backdrop-filter:var(--dsw-menu-backdrop-filter);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent);--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2);isolation:isolate}
+.dsh-mcp-toggle-surface[data-anchor-side=top]{top:var(--dsh-mcp-toggle-window-top);bottom:max(12px,calc(anchor(top) + 4px));align-self:end}
+.dsh-mcp-toggle-pane{display:flex;flex-direction:column;min-height:0;overflow-x:hidden;overflow-y:auto}
+.dsh-mcp-toggle-heading{flex:0 0 auto;padding:6px 8px 2px;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
+.dsh-mcp-toggle-option{box-sizing:border-box;display:flex;align-items:center;gap:6px;width:auto;min-width:100%;min-height:34px;padding:5px 7px;border:none;border-radius:var(--dsw-radius-md);outline:none;background:transparent;color:inherit;text-align:left;cursor:pointer}
+.dsh-mcp-toggle-option:focus-visible{background:var(--dsw-alias-interactive-bg-hover)}
+@media (hover:hover){.dsh-mcp-toggle-option:hover{background:var(--dsw-alias-interactive-bg-hover)}}
+.dsh-mcp-toggle-option:disabled{color:var(--dsw-alias-label-dimmed);cursor:default}
+.dsh-mcp-toggle-option-dead .dsh-mcp-toggle-option-name{color:var(--dsw-alias-state-error-primary)}
+.dsh-mcp-toggle-option-dead .dsh-mcp-toggle-option-detail{color:var(--dsw-alias-state-error-primary);opacity:.8}
+.dsh-mcp-toggle-option-copy{display:flex;flex:1;flex-direction:column;min-width:0}
+.dsh-mcp-toggle-option-name{overflow:hidden;color:inherit;font-size:13px;line-height:18px;font-weight:400;text-overflow:ellipsis;white-space:nowrap}
+.dsh-mcp-toggle-option-detail{overflow:hidden;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:16px;text-overflow:ellipsis;white-space:nowrap}
+.dsh-mcp-toggle-check{display:grid;place-items:center;flex:0 0 14px;color:var(--dsw-alias-label-primary)}
+@position-try --dsh-mcp-toggle-below{top:max(var(--dsh-mcp-toggle-window-top),calc(anchor(bottom) + 4px));bottom:12px;align-self:start}
+@position-try --dsh-mcp-toggle-above{top:var(--dsh-mcp-toggle-window-top);bottom:max(12px,calc(anchor(top) + 4px));align-self:end}
+.dsh-mcp-toggle-surface{position-try-fallbacks:--dsh-mcp-toggle-below,--dsh-mcp-toggle-above}
 `
 
+    /** Manager-fleet states whose instance is dead (marked red in the window). */
+    const DEAD_STATES = new Set(['reconnecting', 'closed', 'failed'])
+
+    /** Whether the view is the v3 server map (else a transient legacy boolean). */
+    const isSetView = (view) => view !== undefined && view !== null && typeof view.servers === 'object'
+
+    /** The menu cell's value line: the pin in short form. */
+    const summaryOf = (view, t) => {
+      if (!isSetView(view)) return view?.available === true ? t('all') : t('off')
+      const live = Object.keys(view.servers)
+      const available = live.filter((server) => view.servers[server] === true)
+      if (Array.isArray(view.tokens)) {
+        if (view.tokens.length === 0) return t('off')
+        if (view.tokens.length === 1 && view.tokens[0] === 'all') return t('all')
+        return view.tokens.map((token) => token.replace(/^(?:g|s):/, '')).join(', ')
+      }
+      if (available.length === 0) return t('off')
+      if (available.length === live.length) return t('all')
+      return available.sort().join(', ')
+    }
+
     /**
-     * The host's `info-outline` icon (14×14 outline circle, dot, stem),
-     * copied path-for-path from the shell's icon table and rendered at 11px
-     * like the native Agent Teams info glyph.
+     * The popupSelect decoration's rows (single pick): All and Off first,
+     * then every configured group, then every single server. The row
+     * matching the current pin is active; a multi-token pin matches no row.
      */
-    function InfoGlyph() {
-      return h('svg', {
-        viewBox: '0 0 14 14', width: 11, height: 11, 'aria-hidden': 'true',
-      },
-        h('path', {
-          fill: 'currentColor',
-          d: 'M12.5757 7.00012C12.5757 3.92085 10.0794 1.42463 7.00012 1.42456C3.9208 1.42456 1.42456 3.9208 1.42456 7.00012C1.42463 10.0794 3.92085 12.5757 7.00012 12.5757C10.0793 12.5756 12.5756 10.0793 12.5757 7.00012ZM13.8002 7.00012C13.8001 10.7559 10.7559 13.8001 7.00012 13.8002C3.2443 13.8002 0.199291 10.7559 0.199219 7.00012C0.199219 3.24426 3.24426 0.199219 7.00012 0.199219C10.7559 0.199291 13.8002 3.2443 13.8002 7.00012Z',
-        }),
-        h('path', { fill: 'currentColor', d: 'M7.6127 3.18921V4.55986H6.38735V3.18921H7.6127Z' }),
-        h('path', { fill: 'currentColor', d: 'M7.6127 5.68921V10.8109H6.38735V5.68921H7.6127Z' }))
+    const optionsOf = (view, t) => {
+      const rows = []
+      const tokens = isSetView(view) && Array.isArray(view.tokens) ? view.tokens : undefined
+      const live = isSetView(view) ? Object.keys(view.servers) : []
+      const coversAll = live.length > 0 && live.every((server) => view.servers[server] === true)
+      const activeToken = (token) => tokens !== undefined && tokens.length === 1
+        && (tokens[0] === token || tokens[0] === 'g:' + token || tokens[0] === 's:' + token)
+      rows.push({ id: 'on', label: t('all'), detail: t('allDetail'), section: 'general', active: tokens !== undefined ? activeToken('all') : coversAll })
+      rows.push({ id: 'off', label: t('off'), section: 'general', active: tokens !== undefined && tokens.length === 0 })
+      for (const group of isSetView(view) && Array.isArray(view.groups) ? view.groups : []) {
+        rows.push({ id: group.id, label: group.id, detail: group.servers.join(', '), section: 'groups', active: activeToken(group.id) })
+      }
+      for (const server of live.sort()) {
+        rows.push({ id: server, label: server, section: 'servers', active: activeToken(server) })
+      }
+      return rows
     }
 
-    /** Native-switch copy: the button IS the track (36×20 pill, 16px thumb sliding 16px), theme tokens only. */
-    function Switch({ checked, disabled, label, onChange }) {
-      return h('button', {
-        type: 'button',
-        role: 'switch',
-        'aria-checked': checked === true,
-        'aria-label': label,
-        disabled: disabled === true,
-        className: 'dsh-mcp-toggle-switch',
-        onClick: () => { if (disabled !== true) onChange(!checked) },
-      }, h('span', { className: 'dsh-mcp-toggle-thumb' }))
-    }
-
-    /** Whether the last user input came from a pointer (host input-modality copy). */
-    let lastInputWasPointer = false
-    let modalityHandlers = undefined
-
-    function bindInputModality() {
-      if (modalityHandlers !== undefined || typeof window === 'undefined') return
-      const onPointerDown = () => { lastInputWasPointer = true }
-      const onKeyDown = () => { lastInputWasPointer = false }
-      window.addEventListener('pointerdown', onPointerDown, true)
-      window.addEventListener('keydown', onKeyDown, true)
-      modalityHandlers = () => {
-        window.removeEventListener('pointerdown', onPointerDown, true)
-        window.removeEventListener('keydown', onKeyDown, true)
-        modalityHandlers = undefined
-        lastInputWasPointer = false
-      }
-    }
-
-    /** Opposite side for the tooltip's viewport flip. */
-    const OPPOSITE_SIDE = { top: 'bottom', bottom: 'top', left: 'right', right: 'left' }
-
-    /**
-     * Resolve the bubble's position for one anchor rectangle: the host's
-     * flip order (preferred side, its opposite, then the perpendicular
-     * sides), 12px viewport margins, and clamping as the fallback.
-     */
-    function placeBubble(anchor, width, height, side, align, gap) {
-      const margin = 12
-      const viewportWidth = window.innerWidth
-      const viewportHeight = window.innerHeight
-      width = Math.min(width, Math.max(0, viewportWidth - margin * 2))
-      height = Math.min(height, Math.max(0, viewportHeight - margin * 2))
-      const clampX = (value) => Math.max(margin, Math.min(value, viewportWidth - margin - width))
-      const clampY = (value) => Math.max(margin, Math.min(value, viewportHeight - margin - height))
-      const vertical = side === 'top' || side === 'bottom'
-      const order = [side, OPPOSITE_SIDE[side], ...(vertical ? ['right', 'left'] : ['bottom', 'top'])]
-      const center = align === 'end' ? anchor.right - width : (anchor.left + anchor.right - width) / 2
-      const candidates = {
-        right: { left: anchor.right + 10, top: clampY((anchor.top + anchor.bottom - height) / 2) },
-        left: { left: anchor.left - 10 - width, top: clampY((anchor.top + anchor.bottom - height) / 2) },
-        bottom: { left: clampX(center), top: anchor.bottom + gap },
-        top: { left: clampX(center), top: anchor.top - gap - height },
-      }
-      for (const candidate of order) {
-        const spot = candidates[candidate]
-        if (spot.left >= margin && spot.top >= margin
-          && spot.left + width <= viewportWidth - margin && spot.top + height <= viewportHeight - margin) {
-          return { ...spot, side: candidate }
-        }
-      }
-      const fallback = candidates[side]
-      return { left: clampX(fallback.left), top: clampY(fallback.top), side }
+    /** One server-set row of the menu window: full / partial / empty coverage. */
+    const rowStateOf = (servers, view) => {
+      let on = 0
+      for (const server of servers) if (view.servers[server] === true) on += 1
+      return on === servers.length && servers.length > 0 ? 'on' : on === 0 ? 'off' : 'mixed'
     }
 
     /**
-     * Self-contained copy of the host Tooltip primitive's behavior: hover
-     * with a delay, focus opening, click-to-pin (`openOnClick`), viewport
-     * flipping, portal mounting, Escape/Tab dismissal, and outside-pointer
-     * dismissal. Styled through the host's tooltip theme tokens.
-     */
-    function Tooltip({
-      label, side = 'top', align = 'center', delayMs = 0, focusDelayMs = 0,
-      gap = 8, maxWidth, portal = false, openOnClick = false, disabled = false, children,
-    }) {
-      const tooltipId = typeof React.useId === 'function' ? React.useId() : 'dsh-mcp-toggle-tip'
-      const [pinned, setPinned] = useState(false)
-      const [anchorRect, setAnchorRect] = useState(null)
-      const anchorRef = useRef(null)
-      const bubbleRef = useRef(null)
-      const timerRef = useRef(null)
-      const modalityRef = useRef({ hover: false, focus: false })
-      const childProps = children.props
-      const open = anchorRect !== null && !disabled
-      const text = typeof label === 'function' ? label() : label
-
-      const clearTimer = () => {
-        if (timerRef.current !== null) {
-          clearTimeout(timerRef.current)
-          timerRef.current = null
-        }
-      }
-      useEffect(() => clearTimer, [])
-
-      const close = () => { setPinned(false); setAnchorRect(null) }
-
-      const openNow = () => {
-        const anchor = anchorRef.current
-        if (anchor !== null) setAnchorRect(anchor.getBoundingClientRect())
-      }
-      const schedule = (delay) => {
-        clearTimer()
-        if (delay <= 0) { openNow(); return }
-        timerRef.current = setTimeout(() => { timerRef.current = null; openNow() }, delay)
-      }
-
-      // Place the bubble whenever it (re)opens: measure, flip, clamp, show.
-      useEffect(() => {
-        const bubble = bubbleRef.current
-        if (anchorRect === null || !open || bubble === null) return
-        const place = () => {
-          const anchor = anchorRef.current
-          if (anchor === null) return
-          const spot = placeBubble(anchor.getBoundingClientRect(), bubble.offsetWidth, bubble.offsetHeight, side, align, gap)
-          const vertical = spot.side === 'top' || spot.side === 'bottom'
-          const shiftX = vertical ? (align === 'end' ? bubble.offsetWidth : bubble.offsetWidth / 2) : 0
-          const shiftY = vertical ? (spot.side === 'top' ? bubble.offsetHeight : 0) : bubble.offsetHeight / 2
-          bubble.style.left = `${spot.left + shiftX}px`
-          bubble.style.top = `${spot.top + shiftY}px`
-          bubble.dataset.side = spot.side
-          bubble.style.visibility = 'visible'
-        }
-        place()
-        const observer = new ResizeObserver(place)
-        observer.observe(bubble, { box: 'border-box' })
-        window.addEventListener('resize', place)
-        return () => {
-          observer.disconnect()
-          window.removeEventListener('resize', place)
-        }
-      }, [anchorRect, side, align, gap, open, pinned])
-
-      // A pin requires click mode; a disabled tooltip drops all state.
-      useEffect(() => {
-        if (pinned && (disabled || !openOnClick)) setPinned(false)
-        if (disabled) {
-          clearTimer()
-          modalityRef.current = { hover: false, focus: false }
-          setAnchorRect(null)
-        }
-      }, [disabled, openOnClick, pinned])
-
-      // While pinned, a pointerdown outside both elements dismisses.
-      useEffect(() => {
-        if (!(openOnClick && open)) return
-        const onPointerDown = (event) => {
-          if (!(event.target instanceof Node)) return
-          if (anchorRef.current?.contains(event.target) !== true && bubbleRef.current?.contains(event.target) !== true) close()
-        }
-        document.addEventListener('pointerdown', onPointerDown)
-        return () => document.removeEventListener('pointerdown', onPointerDown)
-      }, [open, openOnClick])
-
-      // While pinned, Escape (and Tab) dismiss; Escape stays contained.
-      useEffect(() => {
-        if (!(openOnClick && open)) return
-        const onKeyDown = (event) => {
-          if (event.key !== 'Escape' && event.key !== 'Tab') return
-          if (event.key === 'Escape') {
-            event.preventDefault()
-            event.stopPropagation()
-          }
-          close()
-        }
-        document.addEventListener('keydown', onKeyDown, true)
-        return () => document.removeEventListener('keydown', onKeyDown, true)
-      }, [open, openOnClick])
-
-      const bubble = !open ? false : h('span', {
-        ref: bubbleRef,
-        id: openOnClick ? tooltipId : undefined,
-        className: 'dsh-mcp-toggle-bubble',
-        'data-side': side,
-        'data-portal': portal || undefined,
-        'data-pinned': pinned || undefined,
-        'data-align': align,
-        role: 'tooltip',
-        style: {
-          left: `${anchorRect.left}px`,
-          top: `${anchorRect.top}px`,
-          visibility: 'hidden',
-          ...maxWidth === undefined ? {} : { maxWidth: `min(${maxWidth}px, calc(100vw - 24px))` },
-        },
-      }, h('span', { className: 'dsh-mcp-toggle-bubble-label' }, text))
-
-      const trigger = cloneElement(children, {
-        ref: anchorRef,
-        'aria-describedby': openOnClick && open
-          ? [childProps['aria-describedby'], tooltipId].filter(Boolean).join(' ')
-          : childProps['aria-describedby'],
-        onPointerEnter: (event) => {
-          childProps.onPointerEnter?.(event)
-          if (event.pointerType === 'touch') return
-          if (event.pointerType === 'mouse' && !window.matchMedia('(any-hover: hover)').matches) return
-          modalityRef.current.hover = true
-          schedule(delayMs)
-        },
-        onPointerLeave: (event) => {
-          childProps.onPointerLeave?.(event)
-          modalityRef.current.hover = false
-          clearTimer()
-          if (!pinned) close()
-        },
-        onPointerDown: (event) => {
-          childProps.onPointerDown?.(event)
-          if (event.pointerType === 'touch' && !pinned) close()
-        },
-        onClick: (event) => {
-          childProps.onClick?.(event)
-          modalityRef.current.focus = false
-          clearTimer()
-          if (openOnClick && !disabled && !pinned) {
-            setPinned(true)
-            openNow()
-          } else {
-            close()
-          }
-        },
-        onFocus: (event) => {
-          childProps.onFocus?.(event)
-          if (!lastInputWasPointer) {
-            modalityRef.current.focus = true
-            schedule(focusDelayMs)
-          }
-        },
-        onBlur: (event) => {
-          childProps.onBlur?.(event)
-          modalityRef.current.focus = false
-          if (!modalityRef.current.hover && !modalityRef.current.focus && !pinned) close()
-        },
-      })
-
-      return h(Fragment, null,
-        trigger,
-        portal
-          ? bubble !== false && ReactDOM.createPortal(bubble, document.body)
-          : bubble)
-    }
-
-    /**
-     * The menu row. Renders nothing until the projection view arrives and in
-     * sessions addressed to a subagent (parity with the Agent Teams switch).
+     * The menu cell. Renders nothing until the projection view arrives and
+     * in sessions addressed to a subagent (parity with the Agent Teams
+     * switch). Clicking the cell opens the anchored multi-select window;
+     * row clicks accumulate servers into the pin (a result that exactly
+     * matches one group keeps that group's token, so a group's own
+     * reference file still applies).
      */
     function McpModeToggle(props) {
       const addressedChild = props.useSession(snapshot => snapshot.subagent !== null)
       const listedChild = props.useSessions(state => state.byId[props.sessionId]?.origin === 'subagent')
-      if (addressedChild || listedChild) return null
-      return h(RootMcpModeToggle, props)
-    }
-
-    /** Read and change the selection only for root sessions. */
-    function RootMcpModeToggle({ useProjection, locked, reportFailure, t, select }) {
-      const view = useProjection(PROJECTION_KEY)
+      const view = props.useProjection(PROJECTION_KEY)
+      const [open, setOpen] = useState(false)
       const [pending, setPending] = useState(false)
+      // Fleet states fetched from the host when the window opens: the
+      // projection view re-derives only on session events, so its `states`
+      // field can lag a dead or recovered instance; one backend request
+      // refreshes them, applied lazily when the response arrives.
+      const [fetchedStates, setFetchedStates] = useState(undefined)
+      const cellRef = useRef(null)
+      const surfaceRef = useRef(null)
+      const child = addressedChild || listedChild
+
+      // Every hook runs before any conditional return, so the hook count
+      // never depends on view arrival or session role: a page reload that
+      // mounts the cell before the projection loads must not crash React.
+      // While the window is open: Escape closes it (contained), a
+      // pointerdown outside both the window and the cell closes it.
+      useEffect(() => {
+        if (!open) return undefined
+        const onKey = (event) => {
+          if (event.key !== 'Escape') return
+          event.stopPropagation()
+          setOpen(false)
+        }
+        const onPointer = (event) => {
+          const target = event.target
+          if (surfaceRef.current?.contains(target) || cellRef.current?.contains(target)) return
+          setOpen(false)
+        }
+        document.addEventListener('keydown', onKey, true)
+        document.addEventListener('pointerdown', onPointer, true)
+        return () => {
+          document.removeEventListener('keydown', onKey, true)
+          document.removeEventListener('pointerdown', onPointer, true)
+        }
+      }, [open])
+
+      if (child) return null
       if (view === undefined) return null
-      const change = (enabled) => {
+      const t = props.t
+      const disabled = pending || props.locked === true
+      const run = (arg) => {
         setPending(true)
-        void Promise.resolve(select(enabled)).then((failure) => {
-          if (failure !== null && failure !== undefined) reportFailure(t('failed', { message: failure }))
+        void Promise.resolve(props.apply(arg)).then((failure) => {
+          if (failure !== null && failure !== undefined) props.reportFailure(t('failed', { message: failure }))
         }, (error) => {
-          reportFailure(t('failed', { message: error instanceof Error ? error.message : String(error) }))
+          props.reportFailure(t('failed', { message: error instanceof Error ? error.message : String(error) }))
         }).finally(() => { setPending(false) })
       }
-      return h('div', { className: 'dsh-mcp-toggle-row' },
-        h('style', null, CSS),
-        h('span', { className: 'dsh-mcp-toggle-label' },
-          h('span', null, t('label')),
-          h(Tooltip, {
-            label: t('description'),
-            side: 'top',
-            delayMs: 300,
-            maxWidth: 300,
-            portal: true,
-            openOnClick: true,
-          },
-            h('button', {
-              type: 'button',
-              className: 'dsh-mcp-toggle-info',
-              'aria-label': t('infoLabel'),
-            }, h(InfoGlyph)))),
-        h(Switch, {
-          checked: view.available === true,
-          disabled: locked === true || pending,
-          label: t('label'),
-          onChange: change,
-        }))
+
+      const live = isSetView(view) ? Object.keys(view.servers).sort() : []
+      const groups = isSetView(view) && Array.isArray(view.groups) ? view.groups : []
+      const groupsById = new Map(groups.map((group) => [group.id, group]))
+      const currentSet = () => {
+        if (!isSetView(view)) return new Set()
+        if (view.tokens === undefined || view.tokens === null) {
+          return new Set(live.filter((server) => view.servers[server] === true))
+        }
+        const out = new Set()
+        for (const token of view.tokens) {
+          if (token === 'all') { for (const server of live) out.add(server); continue }
+          if (token.startsWith('g:')) {
+            const group = groupsById.get(token.slice(2))
+            if (group !== undefined) { for (const server of group.servers) out.add(server); continue }
+            continue
+          }
+          if (token.startsWith('s:')) { out.add(token.slice(2)); continue }
+          const group = groupsById.get(token)
+          if (group !== undefined) { for (const server of group.servers) out.add(server); continue }
+          out.add(token)
+        }
+        return out
+      }
+      const sendSet = (next) => {
+        if (next.size === 0) return run('off')
+        if (live.length > 0 && live.every((server) => next.has(server))) return run('on')
+        for (const group of groups) {
+          if (group.servers.length === next.size && group.servers.every((server) => next.has(server))) return run('g:' + group.id)
+        }
+        run([...next].sort().map((server) => 's:' + server).join(','))
+      }
+      const toggleRow = (servers, turnOn) => {
+        const base = currentSet()
+        for (const server of servers) {
+          if (turnOn) base.add(server)
+          else base.delete(server)
+        }
+        sendSet(base)
+      }
+
+      // (The open-window Escape / outside-pointer effect runs before the
+      // conditional returns above, keeping the hook order stable across
+      // view arrival.)
+
+      // Opening the window asks the host for the CURRENT fleet statuses
+      // (one backend request) and applies them lazily when the response
+      // arrives; the rows-section `states` const sits below the
+      // closed-window early return, so the merge source is computed inline.
+      const openWindow = () => {
+        setOpen(true)
+        setFetchedStates(undefined)
+        if (typeof props.fetchStates !== 'function') return
+        void props.fetchStates().then((states) => {
+          if (states !== undefined && states !== null) setFetchedStates(states)
+        }, () => { /* keep the projection-derived states */ })
+      }
+      const cell = h('button', {
+        type: 'button',
+        ref: cellRef,
+        className: 'dsh-mcp-toggle-cell',
+        disabled,
+        'aria-haspopup': 'menu',
+        'aria-expanded': open,
+        onClick: () => { open ? setOpen(false) : openWindow() },
+      },
+        h('span', { className: 'dsh-mcp-toggle-cell-label' }, t('label')),
+        h('span', { className: 'dsh-mcp-toggle-cell-value' }, summaryOf(view, t)),
+        h(ChevronRightIcon, { className: 'dsh-mcp-toggle-cell-chevron' }))
+
+      if (!open || !isSetView(view)) {
+        return h('div', { className: 'dsh-mcp-toggle-block' }, h('style', null, CSS), cell)
+      }
+
+      const allState = rowStateOf(live, view)
+      const sectionLabel = { general: t('all'), groups: t('groupsHeading'), servers: t('serversHeading') }
+      const states = fetchedStates !== undefined ? fetchedStates
+        : isSetView(view) && view.states !== undefined && view.states !== null ? view.states : {}
+      const dead = (server) => DEAD_STATES.has(states[server])
+      const rows = []
+      rows.push({ key: 'on', label: t('all'), detail: t('allDetail'), state: allState, toggle: () => run('on') })
+      rows.push({ key: 'off', label: t('off'), state: rowStateOf([], view) === 'off' ? 'off' : 'off', toggle: () => run('off') })
+      for (const group of groups) {
+        const groupDead = group.servers.length > 0 && group.servers.every(dead)
+        rows.push({ key: group.id, label: group.id, detail: group.servers.join(', '), state: rowStateOf(group.servers, view), dead: groupDead, title: groupDead ? t('dead') : undefined, toggle: () => toggleRow(group.servers, rowStateOf(group.servers, view) !== 'on') })
+      }
+      for (const server of live) {
+        rows.push({ key: server, label: server, state: rowStateOf([server], view), dead: dead(server), title: dead(server) ? t('dead') : undefined, toggle: () => toggleRow([server], view.servers[server] !== true) })
+      }
+      // The surface renders INSIDE the menu's DOM tree (like the shell's own
+      // submenu lists, not a body portal): the parent menu then sees clicks
+      // on it as inside itself and stays open, while position:fixed +
+      // CSS anchoring still place it as a separate window above the rows.
+      const window_ = h('div', { ref: surfaceRef, className: 'dsh-mcp-toggle-surface', role: 'menu', 'aria-label': t('label') },
+        h('div', { className: 'dsh-mcp-toggle-pane' },
+          rows.map((row, index) => {
+            const heading = row.section !== undefined && row.section !== rows[index - 1]?.section
+              ? h('div', { className: 'dsh-mcp-toggle-heading' }, sectionLabel[row.section])
+              : null
+            return h(React.Fragment, { key: row.key },
+              heading,
+              h('button', {
+                type: 'button',
+                role: 'menuitemcheckbox',
+                'aria-checked': row.state === 'on' ? true : row.state === 'mixed' ? 'mixed' : false,
+                className: row.dead === true ? 'dsh-mcp-toggle-option dsh-mcp-toggle-option-dead' : 'dsh-mcp-toggle-option',
+                disabled,
+                title: row.title,
+                onClick: row.toggle,
+              },
+                h('span', { className: 'dsh-mcp-toggle-option-copy' },
+                  h('span', { className: 'dsh-mcp-toggle-option-name' }, row.label),
+                  row.detail === undefined ? null : h('span', { className: 'dsh-mcp-toggle-option-detail' }, row.detail)),
+                row.state === 'on' ? h('span', { className: 'dsh-mcp-toggle-check' }, h(CheckIcon))
+                  : row.state === 'mixed' ? h('span', { className: 'dsh-mcp-toggle-check' }, h(DashIcon)) : null))
+          })))
+      return h('div', { className: 'dsh-mcp-toggle-block' }, h('style', null, CSS), cell, window_)
     }
 
     return {
-      inject: ['slots', 'locale'],
+      inject: ['commandUi', 'locale', 'remote', 'remote.commands', 'sessions', 'slots'],
       apply(ctx) {
-        ctx.effect(() => {
-          bindInputModality()
-          return () => modalityHandlers?.()
-        }, 'mcp-toggle: input modality')
         ctx.effect(() => ctx.locale.register(NS, dictionaries), 'mcp-toggle: dictionaries')
-        ctx.inject(['remote', 'remote.commands'], (scope) => {
+        const t = ctx.locale.bind(NS)
+        ctx.inject(['commandUi', 'sessions'], (scope) => {
+          const sessions = scope.sessions
+          scope.effect(() => scope.commandUi.decorate({
+            name: 'mcp-tools',
+            available: (session) => sessions.subagentAddress(session.sessionId) === undefined,
+            ui: {
+              kind: 'popupSelect',
+              searchMode: 'substring',
+              searchLabels: () => ({
+                placeholder: t('search.placeholder'),
+                empty: t('search.empty'),
+                noResults: t('search.noResults'),
+              }),
+              options: async (session) => optionsOf(
+                sessions.binding(session.sessionId)?.session?.projections?.faceOf(PROJECTION_KEY)?.getSnapshot(),
+                t,
+              ),
+              onSelect: async (option, session) => {
+                const live = sessions.binding(session.sessionId)?.session
+                if (live === undefined) throw new Error('this session is not materialized yet')
+                const result = await live.command(`/mcp-tools ${option.id}`)
+                if (!result.ok) {
+                  throw new Error(`the MCP tools switch failed: ${result.error.code}: ${result.error.message}`)
+                }
+                if (!result.value.matched) throw new Error('the host offers no /mcp-tools command')
+              },
+            },
+          }), 'mcp-toggle: /mcp-tools popup decoration')
+        })
+        ctx.inject(['remote', 'remote.commands', 'remote.session', 'sessions', 'slots'], (scope) => {
           scope.slots.inject('conversation.input.model.options', () => scope.slots.register({
             name: 'conversation.input.model.options',
             id: 'dsh-mcp-toggle',
             locale: NS,
             inject: (sessionId) => ({
-              /** Save the selection through the host `/mcp-tools` command. */
-              select: async (enabled) => {
-                const response = await scope.remote.commands.execute(
-                  sessionId,
-                  `/mcp-tools ${enabled ? 'on' : 'off'}`,
-                  [],
-                )
+              /** Set the pin through the host `/mcp-tools` command: 'on', 'off', or a token list. */
+              apply: async (arg) => {
+                const line = arg === 'on' || arg === 'off' ? `/mcp-tools ${arg}` : `/mcp-tools ${String(arg)}`
+                const response = await scope.remote.commands.execute(sessionId, line, [])
                 if (!response.ok) return response.error.message
                 const execution = response.value
                 if (execution === undefined || execution === null) return 'the command did not execute'
                 if (execution.result?.kind === 'error') return execution.result.text
                 return null
+              },
+              /**
+               * Fetch the CURRENT fleet statuses from the host: one backend
+               * request (`remote.session.projections`, injected as the
+               * `remote.session` namespace service) that re-derives the
+               * projection view live — its `states` field is read from the
+               * MCP manager at derivation time, so it is always fresher than
+               * the last pushed row. Returns the per-server state map, or
+               * undefined when nothing conclusive came back (the rows then
+               * keep the pushed view's states).
+               * @returns {Promise<Record<string, string> | undefined>}
+               */
+              fetchStates: async () => {
+                let read = undefined
+                try { read = scope.remote?.session?.projections } catch { read = undefined }
+                if (typeof read !== 'function') return undefined
+                try {
+                  const response = await read({ sessionId })
+                  if (response?.ok !== true) return undefined
+                  const value = response.value
+                  if (value?.kind !== 'sequenced') return undefined
+                  const fetched = value.values?.[PROJECTION_KEY]
+                  if (fetched === undefined || fetched === null || typeof fetched !== 'object') return undefined
+                  const states = fetched.states
+                  if (states === undefined || states === null || typeof states !== 'object') return {}
+                  return states
+                } catch {
+                  return undefined
+                }
               },
             }),
           }, McpModeToggle))

@@ -13,9 +13,12 @@ test("host entry exports the documented plugin surface", async () => {
 	assert.equal(host.COMMAND_NAME, "mcp-tools");
 	assert.equal(host.REFERENCE_SOURCE_KIND, "mcp-toggle/reference");
 	assert.equal(host.DISABLED_SOURCE_KIND, "mcp-toggle/disabled");
+	assert.equal(host.CHANGE_SOURCE_KIND, "mcp-toggle/change");
 	// The schemastery Config for the reference-injection settings.
 	assert.equal(typeof host.Config, "function");
-	const resolved = host.Config({ referencePath: "guide.md" });
+	const resolved = host.Config({ referencePath: "guide.md", groups: [{ id: "w-latest", servers: ["w10x64"] }] });
+	assert.equal(resolved.groups[0].leadGrantable, true);
+	assert.equal(resolved.groups[0].referencePath, "");
 	assert.equal(resolved.referencePath, "guide.md");
 	assert.equal(resolved.maxReferenceBytes, 262144);
 	assert.equal(host.Config({}).referencePath, "");
@@ -45,7 +48,7 @@ test("browser module registers with the loader under its package id", async () =
 			return specifier === "react" ? reactStub : reactDomStub;
 		});
 		assert.equal(typeof plugin.apply, "function");
-		assert.deepEqual([...plugin.inject].sort(), ["locale", "slots"]);
+		assert.deepEqual([...plugin.inject].sort(), ["commandUi", "locale", "remote", "remote.commands", "sessions", "slots"]);
 	} finally {
 		delete globalThis.window;
 	}

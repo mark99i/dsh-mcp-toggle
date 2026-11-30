@@ -5,11 +5,23 @@
 #
 # Optional reference injection: point referencePath at a markdown file from
 # the workspace (relative to the session's working directory, or absolute).
-# It is injected into the dialogue the first time MCP tools are explicitly
-# enabled in a chat, and never duplicated afterwards.
+# It is injected into the dialogue whenever MCP tools become available in
+# a chat, and never duplicated afterwards.
+#
+# Optional device groups (see README): group ids become /mcp-tools and
+# mcp_availability tokens; leadGrantable: false groups and ungrouped
+# servers are user-only for the lead tool.
 - insert:
     - id: mcp-toggle
       name: 'dsh-mcp-toggle'
       config:
         # referencePath: windows-mcp-handover.md
         # maxReferenceBytes: 262144
+        # groups:
+        #     id: w-latest
+        #     servers: [w10x64, w11x64]
+        #     leadGrantable: true
+        #     id: w-legacy
+        #     servers: [w7x64]
+        #     leadGrantable: false
+        #     referencePath: w7-handover.md

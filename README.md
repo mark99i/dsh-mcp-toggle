@@ -6,24 +6,39 @@ teamwork"), the `/mcp-tools` session command, and a lead-facing
 **`mcp_availability`** tool (read or set) for teammate (subagent) chats,
 which have no model menu.
 
-- **Default value** is derived from the session itself: on when MCP tools
-  (`mcp__…`) were used in it, off otherwise — a brand-new chat starts off.
+- **Default value** is derived from the session itself: the set of MCP
+  servers whose tools (`mcp__…`) were used in it — a brand-new chat starts
+  with nothing available.
 - **An explicit toggle is pinned to the chat**: every `/mcp-tools`
   invocation is durably recorded by the stock command executor as a
   `command/run` event in the receiving session's log, and the value is
   derived from that log — it survives host restarts, session resume, page
   reloads, and compaction.
+- **Device groups** (config): declare named groups of MCP servers, e.g.
+  `w-latest: [w10x64, w11x64]`, optionally with `leadGrantable: false`
+  (user-only) and a per-group `referencePath`. The model/reasoning menu
+  (next to the Agent Teams switch) gains an "MCP tools: <current> ▸" cell
+  that opens a **separate anchored multi-select window** styled like the
+  menu's own surfaces — All, Off, every configured group, and every single
+  server as check rows (clicks accumulate: a group row adds its servers, a
+  server row adds itself; a partially covered group shows a dash) — and
+  the bare `/mcp-tools` command opens the shell's native selection popup
+  (the same picker the model command uses, with search). One pick grants a
+  whole group or exactly one device; the lead tool accepts group ids
+  and/or server names as tokens. Without groups, servers are still
+  individually toggleable, and nothing is grantable by the lead tool
+  (ungrouped servers are user-only by design).
 - **Per-agent values with inheritance and no ceiling**: each agent's
-  availability is its own pin, else the lead's pin (teammates inherit the
-  lead's choice until overridden), else the usage-derived default. The lead
-  may keep MCP off for itself while teammates have it on — and can read or
-  flip any teammate through the `mcp_availability {session, on?}` tool
-  (teammate name or session id; omit `on` to read the status; writes are
-  lead-only, and the lead may not target itself — its own availability is
+  availability is its own pinned token list, else the lead's pin (teammates
+  inherit the lead's choice until overridden), else the usage-derived
+  default. The lead may hold fewer servers than a teammate — and can read
+  or set any teammate through the `mcp_availability {session, allow?}`
+  tool (`allow` is the replacement list of group ids and/or server names;
+  omit it to read; writes are lead-only, limited to lead-grantable groups,
+  and the lead may not target itself — its own availability is
   user-controlled). A teammate may call the tool only for itself, without
-  `on`, to read its own status; the reply tells it to ask the lead to
-  enable. A teammate chat
-  can also run `/mcp-tools` in its own composer.
+  `allow`, to read its own status; the reply tells it to ask the lead.
+  A teammate chat can also run `/mcp-tools` in its own composer.
 - While off, MCP tool declarations leave that agent's request `tools` array
   and stop consuming prompt tokens (via the stock `tools.restrict()`
   mechanism).
@@ -41,6 +56,26 @@ which have no model menu.
   (the model-menu switch or `/mcp-tools on`) when a task needs them. On
   every on→off transition.
 
+- **Health and recovery with `dsh-mcp-manager`** (optional, but
+  recommended): when the profile mounts the MCP manager, dead fleet
+  servers stay nameable and grantable — their row in the window turns
+  red for `reconnecting` / `closed` / `failed` (fresh statuses are
+  fetched from the host every time the window opens), and every grant
+  covering a manager-held server recovers it: recoverable states are
+  restarted outright, while a server claiming `connected` is verified by
+  a lightweight probe first — stateless streamable-http servers can hold
+  a stale `connected` long after the process died, and that probe is what
+  catches them. Without the manager the plugin degrades gracefully to a
+  pure availability toggle: no red rows, no restart-on-grant, and a
+  budget-exhausted server (its tools removed from the registry) leaves
+  the menu until it reconnects on its own.
+- **Restrictions survive scope rebuilds**: an agent's deny set is
+  re-established the moment its scope is rebuilt — a disposed teammate
+  cold-resumed by any wake message (a context-reset tool does exactly
+  this) gets its MCP restriction re-applied before its next model
+  request, so a rebuilt scope can never leak `mcp__` tools the chat's
+  effective set excludes.
+
 Injections ride transitions only — never every request — and are live
 command-time effects: restarts, resume, and forks replay nothing. Each
 injected message rides a `<system-reminder>` frame (the harness's own
@@ -49,7 +84,7 @@ chat as a collapsed context row, not a user bubble.
 
 Command (any session of a tree, in its own composer): `/mcp-tools on|off|toggle`
 (bare invocation prints the state); the lead tool is
-`mcp_availability {session, on?}`. Result text is localized to the
+`mcp_availability {session, allow?}`. Result text is localized to the
 user's UI language (8 languages; English when no preference is set).
 
 Install: **Plugins → Add plugin** and paste

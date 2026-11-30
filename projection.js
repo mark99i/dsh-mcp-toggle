@@ -4,28 +4,37 @@
  * The unit folds ONLY existing session event types — no new event vocabulary
  * is written to any session log, so logs stay readable by any DSH build:
  *
- * - `tool/call` / `tool/ptc-dispatch` with an `mcp__…` tool name sets
- *   `mcpUsed: true` — "MCP tools were used in this session".
- * - `command/run` of this plugin's own `/mcp-tools` command sets `selection`:
- *   the stock command executor records the invocation (with its `on`/`off`/
- *   `toggle` argument and pairing `commandId`) durably in the session log
- *   BEFORE the handler runs, so an explicit toggle is pinned to the chat and
- *   survives host restarts, session resume, and compaction (the event is a
- *   log-only append, never a surface node). Events below
- *   `inheritedEventCount` (a forked-in prefix) are ignored, so a forked chat
- *   starts without an inherited selection.
- * - When such an invocation changes the EFFECTIVE availability (`selection`
- *   ?? the usage-derived default), the fold records `flip` — the new value
- *   plus the invocation's `commandId` — so the host handler delivers the
- *   matching guidance on every off→on transition (the MCP reference or the
- *   configured-file fallback notice) and an unavailability notice on every
- *   on→off transition. Matching by `commandId` keeps older flips inert.
+ * - `tool/call` / `tool/ptc-dispatch` with an `mcp__…` tool name records the
+ *   SERVER half of the name in `usedServers` — "these MCP servers were used
+ *   in this session".
+ * - `command/run` of this plugin's own `/mcp-tools` command pins
+ *   `selection`: a sorted list of TOKENS (the literal `all`, configured
+ *   group ids, or server names), resolved against live configuration at
+ *   read time, never at fold time. The stock command executor records the
+ *   invocation durably in the session log BEFORE the handler runs, so a pin
+ *   survives host restarts, session resume, and compaction. Events below
+ *   `inheritedEventCount` (a forked-in prefix) are ignored.
+ * - Legacy arguments keep their v2 meaning: `on` pins `['all']`, `off` pins
+ *   `[]`, and `toggle` flips between `[]` and `['all']` — old chats fold
+ *   identically under the set model.
+ * - Tokens unknown at fold time (not `all`, not a configured group, not a
+ *   live server name) are dropped; an invocation whose tokens ALL drop is
+ *   ignored entirely (a typo never destroys an existing pin).
+ * - When the token list changes, the fold records `flip` — the previous
+ *   tokens (`null` when the pin is new), the new tokens, and the pairing
+ *   `commandId` — so the host handler resolves both sets and delivers the
+ *   matching guidance (reference on empty→non-empty or growth, disabled
+ *   notice on →empty, shrink notice on partial removal).
  *
- * The wire view is `{ available, used }`:
- * - `used` — MCP tools were called somewhere in this session's log.
- * - `available` — the chat's pinned selection when present, otherwise
- *   `mcpUsedInTree(sessionId)` supplied by the host plugin (the session
- *   default: "used in this session, root or live subagents" → on).
+ * The wire view is `{ servers, used, tokens?, groups?, states? }`:
+ * - `servers` — per live server name, whether it is available to the chat.
+ * - `used` — server names called somewhere in this session's log.
+ * - `tokens` — the raw pinned token list, present only when pinned.
+ * - `groups` — the configured groups (`{ id, servers }`), present only when
+ *   groups are configured; the client renders its tree rows from this.
+ * - `states` — per server name, the manager fleet's runtime state
+ *   (`reconnecting`, `closed`, …), present only when the mounted MCP
+ *   manager reports any; the client marks dead instances.
  *
  * @module dsh-mcp-toggle/projection
  */
@@ -38,27 +47,69 @@ export const MCP_TOOL_PREFIX = 'mcp__'
 /** The `/` command name this plugin registers. */
 export const COMMAND_NAME = 'mcp-tools'
 
+/** Producer source kind of the injected MCP enable guidance message. */
 export const REFERENCE_SOURCE_KIND = 'mcp-toggle/reference'
 
+/** Producer source kind of the injected MCP-disabled notice message. */
 export const DISABLED_SOURCE_KIND = 'mcp-toggle/disabled'
 
-/** Selection arguments the fold understands. */
+/** Producer source kind of the injected availability-change notice message (shrink or growth). */
+export const CHANGE_SOURCE_KIND = 'mcp-toggle/change'
+
+/** Token that grants every live MCP server, including future ones. */
+const ALL_TOKEN = 'all'
+
 const ON = 'on'
 const OFF = 'off'
 const TOGGLE = 'toggle'
 
+/**
+ * The server half of one `mcp__…` tool name, or undefined for non-MCP names.
+ */
+export function serverOfToolName(name) {
+  if (typeof name !== 'string' || !name.startsWith(MCP_TOOL_PREFIX)) return undefined
+  const rest = name.slice(MCP_TOOL_PREFIX.length)
+  const cut = rest.indexOf('__')
+  return cut === -1 ? rest : rest.slice(0, cut)
+}
+
 export function isMcpToolName(name) {
-  return typeof name === 'string' && name.startsWith(MCP_TOOL_PREFIX)
+  return serverOfToolName(name) !== undefined
 }
 
-export function normalizeCommandArgument(args) {
-  return typeof args === 'string' ? args.trim().toLowerCase() : ''
+/**
+ * Parse one raw command input. Legacy keywords are matched
+ * case-insensitively; token lists keep each token's case and order is
+ * normalized (deduped, sorted) so equivalent invocations fold identically.
+ * Tokens may carry explicit prefixes: `g:<id>` names a configured group,
+ * `s:<name>` a single server; unprefixed tokens keep the group-first
+ * resolution.
+ * @returns {{ kind: 'status' }} | {{ kind: 'toggle' }} |
+ * {{ kind: 'set', tokens: string[] }} | {{ kind: 'invalid', argument: string }}
+ */
+export function parseCommandInput(rawInput) {
+  const trimmed = typeof rawInput === 'string' ? rawInput.trim() : ''
+  if (trimmed === '') return { kind: 'status' }
+  const lower = trimmed.toLowerCase()
+  if (lower === ON) return { kind: 'set', tokens: [ALL_TOKEN] }
+  if (lower === OFF) return { kind: 'set', tokens: [] }
+  if (lower === TOGGLE) return { kind: 'toggle' }
+  const tokens = [...new Set(trimmed.split(',').map((token) => token.trim()).filter((token) => token !== ''))].sort()
+  if (tokens.length === 0 || tokens.some((token) => !TOKEN_PATTERN.test(token))) {
+    return { kind: 'invalid', argument: trimmed }
+  }
+  return { kind: 'set', tokens }
 }
 
-/** One effective-availability change caused by an explicit `/mcp-tools` invocation. */
+/** One pin token: `g:<group>`, `s:<server>`, a bare group/server name, or `all`. */
+const TOKEN_PATTERN = /^(?:g|s):[A-Za-z0-9][A-Za-z0-9._-]*$|^[A-Za-z0-9][A-Za-z0-9._-]*$/
+
+/** One token-list change caused by an explicit `/mcp-tools` invocation. */
 const flipSchema = z.object({
-  /** The effective availability after the change. */
-  to: z.boolean(),
+  /** Previous pinned tokens; null when the pin is new. */
+  from: z.array(z.string()).nullable(),
+  /** The new pinned tokens. */
+  to: z.array(z.string()),
   /** Pairing id of the `command/run` event that caused the change. */
   commandId: z.string().min(1),
 }).strict()
@@ -66,90 +117,144 @@ const flipSchema = z.object({
 const stateSchema = z.object({
   sessionId: z.string().min(1),
   inheritedEventCount: z.number().int().nonnegative(),
-  mcpUsed: z.boolean(),
-  selection: z.boolean().optional(),
+  usedServers: z.array(z.string()),
+  selection: z.array(z.string()).optional(),
   flip: flipSchema.optional(),
 }).strict()
 
+const groupEntrySchema = z.object({
+  id: z.string(),
+  servers: z.array(z.string()),
+}).strict()
+
 const viewSchema = z.object({
-  available: z.boolean(),
-  used: z.boolean(),
+  servers: z.record(z.string(), z.boolean()),
+  used: z.array(z.string()),
+  tokens: z.array(z.string()).optional(),
+  groups: z.array(groupEntrySchema).optional(),
+  states: z.record(z.string(), z.string()).optional(),
 }).strict()
 
 /**
- * Apply one committed session event. Pure and synchronous; returns the same
- * reference for events the unit ignores.
- * @param {import('./projection.js').McpToggleState} state - state covering all prior events.
- * @param {{ type: string, seq?: number, data?: unknown }} event - the next committed session event.
- * @returns {import('./projection.js').McpToggleState} the next state.
+ * Build the event fold for one host instance. The fold filters tokens
+ * through `knownTokens` (live group ids plus server names plus `all`), so
+ * the callback must reflect the configuration current at fold time.
+ * @param {() => Set<string>} knownTokens - tokens the fold accepts.
+ * @returns the pure, synchronous `apply(state, event)` fold.
  */
-export function applyToggleEvent(state, event) {
-  if (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch') {
-    const data = event.data
-    if (state.mcpUsed !== true && isMcpToolName(data?.name)) {
-      return { ...state, mcpUsed: true }
+export function createToggleFold(knownTokens) {
+  return function applyToggleEvent(state, event) {
+    if (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch') {
+      const server = serverOfToolName(event.data?.name)
+      if (server !== undefined && !state.usedServers.includes(server)) {
+        return { ...state, usedServers: [...state.usedServers, server].sort() }
+      }
+      return state
+    }
+    if (event.type === 'command/run') {
+      // A forked-in prefix belongs to the parent chat; the fork starts unselected.
+      if (typeof event.seq === 'number' && event.seq < state.inheritedEventCount) return state
+      const data = event.data
+      if (data?.name !== COMMAND_NAME) return state
+      const parsed = parseCommandInput(typeof data.args === 'string' ? data.args : '')
+      if (parsed.kind === 'status' || parsed.kind === 'invalid') return state
+      let next
+      if (parsed.kind === 'toggle') {
+        const previousOn = state.selection !== undefined
+          ? state.selection.length > 0
+          : state.usedServers.length > 0
+        next = previousOn ? [] : [ALL_TOKEN]
+      } else {
+        // Unknown tokens drop; an invocation whose tokens all drop is
+        // ignored entirely, so a typo never destroys an existing pin.
+        next = parsed.tokens.filter((token) => knownTokens().has(token))
+        if (next.length === 0 && parsed.tokens.length > 0) return state
+        next = [...new Set(next)].sort()
+      }
+      // Repeating the same pinned tokens allocates nothing and flips nothing.
+      if (state.selection !== undefined && arraysEqual(state.selection, next)) return state
+      const commandId = typeof data?.commandId === 'string' && data.commandId !== ''
+        ? data.commandId
+        : undefined
+      const flip = commandId !== undefined
+        ? { from: state.selection ?? null, to: next, commandId }
+        : state.flip
+      return { ...state, selection: next, ...(flip === undefined ? {} : { flip }) }
     }
     return state
   }
-  if (event.type === 'command/run') {
-    // A forked-in prefix belongs to the parent chat; the fork starts unselected.
-    if (typeof event.seq === 'number' && event.seq < state.inheritedEventCount) return state
-    const data = event.data
-    if (data?.name !== COMMAND_NAME) return state
-    const argument = normalizeCommandArgument(data.args)
-    if (argument !== ON && argument !== OFF && argument !== TOGGLE) {
-      // A status invocation or an invalid argument records no selection.
-      return state
-    }
-    const commandId = typeof data?.commandId === 'string' && data.commandId !== ''
-      ? data.commandId
-      : undefined
-    // Effective availability before this invocation: the pinned selection,
-    // else the usage-derived default.
-    const previous = state.selection ?? state.mcpUsed
-    const next = argument === TOGGLE ? !previous : argument === ON
-    // Repeating the same pinned value allocates nothing and flips nothing.
-    if (state.selection === next) return state
-    // A flip is recorded only when the EFFECTIVE value changed, and only when
-    // the pairing id is usable; otherwise the previous flip stays inert.
-    const flip = next !== previous && commandId !== undefined
-      ? { to: next, commandId }
-      : state.flip
-    return { ...state, selection: next, ...(flip === undefined ? {} : { flip }) }
+}
+
+function arraysEqual(left, right) {
+  if (left.length !== right.length) return false
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false
   }
-  return state
+  return true
 }
 
 /**
+ * Host callbacks the projection needs; all are live configuration reads.
+ * @typedef {object} ProjectionHost
+ * @property {() => Set<string>} knownTokens - accepted pin tokens.
+ * @property {(tokens: string[]) => Set<string>} resolveTokens - tokens to server names.
+ * @property {(rootSessionId: string) => Set<string>} usedServersInTree - usage default.
+ * @property {() => Set<string>} liveServerNames - every live MCP server.
+ * @property {() => Map<string, string>} [serverStates] - per manager-fleet
+ *   server, its runtime state (live read; optional for older hosts).
+ * @property {() => Array<{ id: string, servers: string[] }>} groups - configured groups.
+ */
+
+/**
  * Build the projection definition for the host plugin.
- * @param {(sessionId: string) => boolean} mcpUsedInTree - resolves the
- * session-derived default for one root session id (usage in the root log or
- * any live subagent's log).
+ * @param {ProjectionHost} host - live configuration callbacks.
  * @returns the projection definition to pass to `ctx.sessionProjections.register`.
  */
-export function createMcpToggleProjection(mcpUsedInTree) {
+export function createMcpToggleProjection(host) {
+  const apply = createToggleFold(host.knownTokens)
   /** Single-slot view cache: the drive compares views with `Object.is`. */
   let cachedKey = ''
   let cachedView = undefined
   return {
     key: 'mcpTools',
-    stateVersion: 2,
+    stateVersion: 3,
     stateSchema,
     init(header, inheritedEventCount = 0) {
-      return { sessionId: header.id, inheritedEventCount, mcpUsed: false }
+      return { sessionId: header.id, inheritedEventCount, usedServers: [] }
     },
-    apply: applyToggleEvent,
+    apply,
     wire: {
       viewSchema,
       // Session-list summaries do not need this value; opened sessions keep it.
       summary: false,
       view(state) {
         const available = state.selection !== undefined
-          ? state.selection
-          : mcpUsedInTree(state.sessionId) === true
-        const key = `${state.sessionId}\u0000${available ? 1 : 0}\u0000${state.mcpUsed ? 1 : 0}`
+          ? host.resolveTokens(state.selection)
+          : host.usedServersInTree(state.sessionId)
+        const live = [...host.liveServerNames()].sort()
+        const servers = {}
+        for (const name of live) servers[name] = available.has(name)
+        const states = typeof host.serverStates === 'function' ? host.serverStates() : new Map()
+        const stateEntries = live
+          .map((name) => [name, states.get(name)])
+          .filter(([, value]) => typeof value === 'string' && value !== '')
+        const groups = host.groups()
+        const key = JSON.stringify([
+          state.selection ?? null,
+          live,
+          [...available].sort(),
+          state.usedServers,
+          groups.map((group) => [group.id, group.servers]),
+          stateEntries,
+        ])
         if (key !== cachedKey || cachedView === undefined) {
-          cachedView = { available, used: state.mcpUsed === true }
+          cachedView = {
+            servers,
+            used: state.usedServers,
+            ...(state.selection !== undefined ? { tokens: state.selection } : {}),
+            ...(groups.length > 0 ? { groups } : {}),
+            ...(stateEntries.length > 0 ? { states: Object.fromEntries(stateEntries) } : {}),
+          }
           cachedKey = key
         }
         return cachedView

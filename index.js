@@ -33,6 +33,11 @@
  * registry changes (MCP server connect/re-sync), a new agent joins the
  * tree, or the projection view changes (a recorded toggle).
  *
+ * When a grant makes servers newly available, the plugin also asks the
+ * mounted MCP manager (when present) to restart any of them held in a
+ * recoverable state (reconnecting/closed/failed) — a server whose reconnect
+ * budget ran out would otherwise stay toolless despite the grant. Only
+ * manager-owned instances are touched; failures never break the command.
  * Guidance injections ride the EFFECTIVE-VALUE TRANSITIONS, not every
  * request: the projection fold records, for the `/mcp-tools` invocation
  * that changed the effective availability, a `flip` naming the command,
@@ -65,9 +70,17 @@ import { readFile, stat } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, resolve } from 'node:path'
 import z from '@deepseek-ai/schemastery'
-import { COMMAND_NAME, DISABLED_SOURCE_KIND, REFERENCE_SOURCE_KIND, createMcpToggleProjection } from './projection.js'
+import {
+  CHANGE_SOURCE_KIND,
+  COMMAND_NAME,
+  DISABLED_SOURCE_KIND,
+  REFERENCE_SOURCE_KIND,
+  createMcpToggleProjection,
+  parseCommandInput,
+  serverOfToolName,
+} from './projection.js'
 
-export { COMMAND_NAME, DISABLED_SOURCE_KIND, REFERENCE_SOURCE_KIND }
+export { CHANGE_SOURCE_KIND, COMMAND_NAME, DISABLED_SOURCE_KIND, REFERENCE_SOURCE_KIND }
 
 /** In-place deep freeze: the harness freezes every published message graph. */
 const deepFreeze = (value) => {
@@ -96,14 +109,41 @@ export const inject = ['tools', 'sessionProjections', 'agents', 'subagents']
 export const Config = z.object({
   referencePath: z.string().default('').description('Markdown file injected into the dialogue whenever MCP tools change from off to on in a session; workspace-relative or absolute. Empty injects a fallback notice instead.'),
   maxReferenceBytes: z.number().min(1).max(4 * 1024 * 1024).default(256 * 1024).description('Maximum size of the injected reference file in bytes.'),
+  groups: z.array(z.object({
+    id: z.string().pattern(/^[A-Za-z0-9][A-Za-z0-9._-]*$/).description('Group id, used as the /mcp-tools and mcp_availability token.'),
+    servers: z.array(z.string().min(1)).min(1).description('MCP server names (the mcp__ prefix segment) this group covers.'),
+    leadGrantable: z.boolean().default(true).description('Whether the lead-facing mcp_availability tool may grant this group; false = user-only (the user can still grant it through the UI rows or the command).'),
+    referencePath: z.string().default('').description('Optional markdown file injected when this group is granted, overriding the global referencePath.'),
+  })).default([]).description('Device groups for granular MCP availability. Without groups, the tool cannot grant anything: servers not covered by a lead-grantable group are user-only.'),
 })
 
-/** Plugin-owned command identity; the harness's `CommandDefinitionId` brand is a compile-time-only cast. */
+/**
+ * Plugin-owned command identity; the harness's `CommandDefinitionId` brand is a compile-time-only cast.
+ */
 const DEFINITION_ID = 'dsh-mcp-toggle'
+
+/**
+ * Dev-only test mode: flip `testMode` to true to substitute the built-in
+ * groups below for the configured groups at config-read time; a plugin
+ * reload picks the change up. `setTestGroups` lets the test suite pin the
+ * mode so it stays green regardless of this flag's current value.
+ */
+let testMode = false
+let testGroupsValue = [
+  { id: 'w-latest', servers: ['w10x64', 'w11x64'], leadGrantable: true },
+  { id: 'w-legacy', servers: ['w7x64'], leadGrantable: false },
+]
+
+/** Dev-only: override the test-mode flag and its built-in groups. */
+export function setTestGroups(enabled, groups) {
+  testMode = enabled === true
+  if (Array.isArray(groups)) testGroupsValue = groups
+}
 
 /** Localized command result text by primary language subtag (the client module's locale set); English fallback. */
 const COMMAND_TEXT = {
   en: {
+    unknownTokens: (tokens) => `unknown group or server: ${Array.isArray(tokens) ? tokens.join(', ') : tokens}`,
     available: 'available', hidden: 'hidden', used: 'used', notUsed: 'not used',
     status: (state, usage) => `MCP tools: ${state} (session usage: ${usage}). Use "mcp-tools on", "mcp-tools off", or "mcp-tools toggle".`,
     changed: (state) => `MCP tools ${state} for this session.`,
@@ -111,6 +151,7 @@ const COMMAND_TEXT = {
     readFailure: (failure) => `the MCP reference file could not be read: ${failure}`,
   },
   ru: {
+    unknownTokens: (tokens) => `неизвестная группа или сервер: ${Array.isArray(tokens) ? tokens.join(', ') : tokens}`,
     available: 'доступны', hidden: 'скрыты', used: 'использовались', notUsed: 'не использовались',
     status: (state, usage) => `Инструменты MCP: ${state} (использование в сессии: ${usage}). Используйте "mcp-tools on", "mcp-tools off" или "mcp-tools toggle".`,
     changed: (state) => `Инструменты MCP ${state} для этой сессии.`,
@@ -118,6 +159,7 @@ const COMMAND_TEXT = {
     readFailure: (failure) => `не удалось прочитать справочный файл MCP: ${failure}`,
   },
   zh: {
+    unknownTokens: (tokens) => `未知的组或服务器：${Array.isArray(tokens) ? tokens.join('、') : tokens}`,
     available: '可用', hidden: '已隐藏', used: '已使用', notUsed: '未使用',
     status: (state, usage) => `MCP 工具：${state}（会话使用情况：${usage}）。可使用 "mcp-tools on"、"mcp-tools off" 或 "mcp-tools toggle"。`,
     changed: (state) => `本会话的 MCP 工具${state}。`,
@@ -125,6 +167,7 @@ const COMMAND_TEXT = {
     readFailure: (failure) => `无法读取 MCP 参考文件：${failure}`,
   },
   de: {
+    unknownTokens: (tokens) => `unbekannte Gruppe oder Server: ${Array.isArray(tokens) ? tokens.join(', ') : tokens}`,
     available: 'verfügbar', hidden: 'ausgeblendet', used: 'verwendet', notUsed: 'nicht verwendet',
     status: (state, usage) => `MCP-Tools: ${state} (Sitzungsnutzung: ${usage}). Verwenden Sie "mcp-tools on", "mcp-tools off" oder "mcp-tools toggle".`,
     changed: (state) => `MCP-Tools sind für diese Sitzung ${state}.`,
@@ -132,6 +175,7 @@ const COMMAND_TEXT = {
     readFailure: (failure) => `die MCP-Referenzdatei konnte nicht gelesen werden: ${failure}`,
   },
   es: {
+    unknownTokens: (tokens) => `grupo o servidor desconocido: ${Array.isArray(tokens) ? tokens.join(', ') : tokens}`,
     available: 'disponibles', hidden: 'ocultas', used: 'usadas', notUsed: 'sin usar',
     status: (state, usage) => `Herramientas MCP: ${state} (uso en la sesión: ${usage}). Use "mcp-tools on", "mcp-tools off" o "mcp-tools toggle".`,
     changed: (state) => `Las herramientas MCP están ${state} en esta sesión.`,
@@ -139,6 +183,7 @@ const COMMAND_TEXT = {
     readFailure: (failure) => `no se pudo leer el archivo de referencia de MCP: ${failure}`,
   },
   fr: {
+    unknownTokens: (tokens) => `groupe ou serveur inconnu : ${Array.isArray(tokens) ? tokens.join(', ') : tokens}`,
     available: 'disponibles', hidden: 'masqués', used: 'utilisés', notUsed: 'non utilisés',
     status: (state, usage) => `Outils MCP : ${state} (utilisation dans la session : ${usage}). Utilisez « mcp-tools on », « mcp-tools off » ou « mcp-tools toggle ».`,
     changed: (state) => `Les outils MCP sont ${state} pour cette session.`,
@@ -146,6 +191,7 @@ const COMMAND_TEXT = {
     readFailure: (failure) => `impossible de lire le fichier de référence MCP : ${failure}`,
   },
   ja: {
+    unknownTokens: (tokens) => `不明なグループまたはサーバー: ${Array.isArray(tokens) ? tokens.join('、') : tokens}`,
     available: '利用可能', hidden: '非表示', used: '使用済み', notUsed: '未使用',
     status: (state, usage) => `MCP ツール: ${state}（セッションでの使用: ${usage}）。"mcp-tools on"、"mcp-tools off"、"mcp-tools toggle" を使用してください。`,
     changed: (state) => `このセッションの MCP ツールは${state}です。`,
@@ -153,6 +199,7 @@ const COMMAND_TEXT = {
     readFailure: (failure) => `MCP リファレンスファイルを読み込めませんでした: ${failure}`,
   },
   pt: {
+    unknownTokens: (tokens) => `grupo ou servidor desconhecido: ${Array.isArray(tokens) ? tokens.join(', ') : tokens}`,
     available: 'disponíveis', hidden: 'ocultas', used: 'usadas', notUsed: 'não usadas',
     status: (state, usage) => `Ferramentas MCP: ${state} (uso na sessão: ${usage}). Use "mcp-tools on", "mcp-tools off" ou "mcp-tools toggle".`,
     changed: (state) => `As ferramentas MCP estão ${state} nesta sessão.`,
@@ -225,33 +272,207 @@ export async function apply(ctx, config = {}) {
     }
   }
 
-  /** Whether any live tree member called an `mcp__…` tool; subagent calls live in the children's own logs. */
-  const mcpUsedInTree = (rootId) => {
-    for (const agent of ctx.agents.list()) {
-      const root = rootOf(agent)
-      if (root.session.id !== rootId) continue
-      if (stateOf(agent.session)?.mcpUsed === true) return true
+  /**
+   * Configured groups, normalized: unique ids, deduped server lists, grant
+   * policy, and optional per-group reference file.
+   */
+  /**
+   * Test mode (dev only): substitute the built-in groups for the configured
+   * ones at config-read time.
+   */
+  const groupsInput = testMode === true
+    ? testGroupsValue
+    : (Array.isArray(config.groups) ? config.groups : [])
+
+  /** Normalized groups by id. */
+  const groupsById = new Map()
+  for (const entry of groupsInput) {
+    const id = typeof entry?.id === 'string' ? entry.id : ''
+    if (id === '') continue
+    if (groupsById.has(id)) {
+      ctx.logger.warn(`mcp-toggle: duplicate group id "${id}" ignored`)
+      continue
     }
-    return false
+    groupsById.set(id, {
+      id,
+      servers: [...new Set(Array.isArray(entry.servers)
+        ? entry.servers.filter((server) => typeof server === 'string' && server !== '')
+        : [])],
+      leadGrantable: entry.leadGrantable !== false,
+      referencePath: typeof entry.referencePath === 'string' ? entry.referencePath : '',
+    })
   }
 
   /**
-   * Effective MCP availability for one agent, per-session with inheritance:
-   * the agent's own pinned `/mcp-tools` selection first, else the pinned
-   * selection of its tree's root (new teammates inherit the lead's choice),
-   * else the usage-derived tree default. There is deliberately NO ceiling:
-   * a teammate may be enabled while its lead stays disabled.
+   * The mounted MCP manager's fleet views, when present: a server whose
+   * reconnect budget ran out has its tools removed from the registry, but
+   * it stays a NAMEABLE, grantable target — the grant then restarts it,
+   * and the recovered tools flow to the pinned agents.
    */
-  const effectiveOfAgent = (agent) => {
-    if (agent === undefined) return false
+  const managerFleetViews = () => {
+    try {
+      const manager = typeof ctx.get === 'function' ? ctx.get('mcpManager') : undefined
+      const views = typeof manager?.list === 'function' ? manager.list() : undefined
+      return Array.isArray(views) ? views : []
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * Per-server runtime state from the manager fleet (live read): the
+   * client marks rows whose instance is dead (reconnecting/closed/failed).
+   */
+  const serverStates = () => {
+    const out = new Map()
+    for (const view of managerFleetViews()) {
+      if (typeof view?.name === 'string' && view.name !== '' && typeof view?.status?.state === 'string') {
+        out.set(view.name, view.status.state)
+      }
+    }
+    return out
+  }
+
+  /**
+   * Every MCP server name (the mcp__ prefix segment): live registrations
+   * plus the manager's fleet, so budget-exhausted instances stay grantable.
+   */
+  const liveServerNames = () => {
+    const out = new Set(mcpGlobalNames().map((name) => serverOfToolName(name)).filter((server) => server !== undefined))
+    for (const view of managerFleetViews()) {
+      if (typeof view?.name === 'string' && view.name !== '') out.add(view.name)
+    }
+    return out
+  }
+
+  /** Pin tokens the current configuration accepts: all, group ids, server names, and their g:/s: forms. */
+  const knownTokens = () => {
+    const out = new Set(['all', ...groupsById.keys(), ...liveServerNames()])
+    for (const id of groupsById.keys()) out.add(`g:${id}`)
+    for (const server of liveServerNames()) out.add(`s:${server}`)
+    return out
+  }
+
+  /**
+   * Resolve pin tokens to a set of server names, at read time: `all` maps
+   * to every live server, `g:<id>` to that configured group's servers,
+   * `s:<name>` to the server itself, and a bare name to its group when one
+   * is configured, else to the server (so pre-granting servers that appear
+   * later works for free).
+   */
+  const resolveTokens = (tokens) => {
+    const out = new Set()
+    for (const token of tokens) {
+      if (token === 'all') {
+        for (const server of liveServerNames()) out.add(server)
+        continue
+      }
+      if (token.startsWith('g:')) {
+        const group = groupsById.get(token.slice(2))
+        if (group !== undefined) for (const server of group.servers) out.add(server)
+        continue
+      }
+      if (token.startsWith('s:')) {
+        out.add(token.slice(2))
+        continue
+      }
+      const group = groupsById.get(token)
+      if (group !== undefined) {
+        for (const server of group.servers) out.add(server)
+        continue
+      }
+      out.add(token)
+    }
+    return out
+  }
+
+  /** Servers the lead-facing tool may grant: those covered by lead-grantable groups only. */
+  const grantableServers = () => {
+    const out = new Set()
+    for (const group of groupsById.values()) {
+      if (!group.leadGrantable) continue
+      for (const server of group.servers) out.add(server)
+    }
+    return out
+  }
+
+  /**
+   * Servers used by any live member of the root's tree; subagent tool calls
+   * live in the children's own session logs, so the default inspects every
+   * live tree member.
+   */
+  const usedServersInTree = (rootId) => {
+    const out = new Set()
+    for (const agent of ctx.agents.list()) {
+      const root = rootOf(agent)
+      if (root.session.id !== rootId) continue
+      for (const server of stateOf(agent.session)?.usedServers ?? []) out.add(server)
+    }
+    return out
+  }
+
+  /**
+   * Effective MCP availability for one agent as a set of server names, with
+   * inheritance: the agent's own pinned token list first, else the pinned
+   * token list of its tree's root, else the usage-derived tree default.
+   * There is deliberately NO ceiling: a teammate may hold servers its lead
+   * does not.
+   */
+  const effectiveSetOf = (agent) => {
+    if (agent === undefined) return new Set()
     const own = stateOf(agent.session)?.selection
-    if (own !== undefined) return own
+    if (own !== undefined) return resolveTokens(own)
     const root = rootOf(agent)
     if (root !== agent) {
       const inherited = stateOf(root.session)?.selection
-      if (inherited !== undefined) return inherited
+      if (inherited !== undefined) return resolveTokens(inherited)
     }
-    return mcpUsedInTree(root.session.id)
+    return usedServersInTree(root.session.id)
+  }
+
+  /** Whether the set covers every live MCP server. */
+  const coversAllLive = (set) => {
+    const live = liveServerNames()
+    if (live.size === 0) return false
+    for (const server of live) {
+      if (!set.has(server)) return false
+    }
+    return true
+  }
+
+  /** One-line summary of a set for refusal messages: off / on / on for X, Y. */
+  const summarizeSet = (set) => {
+    if (set.size === 0) return 'off'
+    if (coversAllLive(set)) return 'on'
+    return `on for ${[...set].sort().join(', ')}`
+  }
+
+  /** Multi-line per-group and per-server listing of a set for tool reads. */
+  const availabilityListing = (set) => {
+    const lines = []
+    for (const group of groupsById.values()) {
+      const on = group.servers.filter((server) => set.has(server))
+      const state = on.length === group.servers.length ? 'on' : on.length === 0 ? 'off' : `partial (${on.sort().join(', ')})`
+      lines.push(`- ${group.id} (${group.servers.sort().join(', ')}): ${state}`)
+    }
+    const grouped = new Set([...groupsById.values()].flatMap((group) => group.servers))
+    for (const server of [...set].concat([...liveServerNames()]).sort()) {
+      if (grouped.has(server)) continue
+      if (lines.some((line) => line.startsWith(`- ${server} `))) continue
+      lines.push(`- ${server}: ${set.has(server) ? 'on' : 'off'}`)
+    }
+    if (lines.length === 0) lines.push(set.size === 0 ? 'off (no MCP servers)' : `on for ${[...set].sort().join(', ')}`)
+    return lines.join('\n')
+  }
+
+  /** The reference file for one token list: the first group with its own, else the global. */
+  const referencePathFor = (tokens) => {
+    for (const token of tokens) {
+      const id = token.startsWith('g:') ? token.slice(2) : token
+      const group = groupsById.get(id)
+      if (group !== undefined && group.referencePath !== '') return group.referencePath
+    }
+    return typeof config.referencePath === 'string' ? config.referencePath.trim() : ''
   }
 
   /** Sorted mcp__ tool names; the sort keeps the restriction deny key stable. */
@@ -265,10 +486,24 @@ export async function apply(ctx, config = {}) {
     return names.sort()
   }
 
-  /** Reconcile one agent's restriction; idempotent while the deny set is unchanged. */
+  /**
+   * Reconcile one agent's restriction; idempotent while the deny set is
+   * unchanged. The deny set is every live mcp__ tool whose server is NOT in
+   * the agent's effective set.
+   */
   const syncAgentInner = (agent) => {
-    const hide = effectiveOfAgent(agent) === false
-    const names = hide ? mcpGlobalNames() : []
+    let names
+    try {
+      const allowed = effectiveSetOf(agent)
+      names = mcpGlobalNames().filter((name) => !allowed.has(serverOfToolName(name)))
+    } catch (error) {
+      // A transient failure while an agent materializes (a cold resume can
+      // announce the agent before its projection cells or scope settle)
+      // must not crash the listener chain; the next agent/pre-step
+      // re-attempts the sync before any model request.
+      ctx.logger.warn(`mcp-toggle: could not compute the MCP restriction for agent "${agent?.id}": ${error instanceof Error ? error.message : String(error)}`)
+      return
+    }
     const key = names.join('\u0000')
     const entry = restrictionBook.get(agent.id)
     if (names.length === 0) {
@@ -278,11 +513,15 @@ export async function apply(ctx, config = {}) {
       }
       return
     }
-    if (entry !== undefined && entry.key === key) return
+    // The entry must belong to THIS agent object: a cold resume recreates
+    // the agent (a fresh scope) under the same id, and the stale entry's
+    // disposer belongs to the dead scope — without the identity check the
+    // skip below would leave the rebuilt scope unrestricted.
+    if (entry !== undefined && entry.key === key && entry.agent === agent) return
     if (entry !== undefined) safeDispose(entry.dispose)
     try {
       const dispose = agent.ctx.tools.restrict({ deny: names })
-      restrictionBook.set(agent.id, { dispose, key })
+      restrictionBook.set(agent.id, { dispose, key, agent })
     } catch (error) {
       restrictionBook.delete(agent.id)
       ctx.logger.warn(`mcp-toggle: could not restrict MCP tools for agent "${agent.id}": ${String(error)}`)
@@ -332,6 +571,32 @@ export async function apply(ctx, config = {}) {
   const reminderFrame = (body) => `<system-reminder>\n${body.replaceAll(REMINDER_CLOSE, '<\\/system-reminder>')}\n${REMINDER_CLOSE}`
 
   /**
+   * Read one reference file against the target session's workspace. Shared
+   * by the enable guidance and the availability-change notice.
+   * @returns {{ text?: string, failure?: string }} the content, or a failure reason.
+   */
+  const readReference = async (agent, path) => {
+    if (path === '') return {}
+    const limit = typeof config.maxReferenceBytes === 'number' ? config.maxReferenceBytes : 256 * 1024
+    const base = typeof agent.session.header.cwd === 'string' && agent.session.header.cwd !== ''
+      ? agent.session.header.cwd
+      : process.cwd()
+    const file = isAbsolute(path) ? path : resolve(base, path)
+    try {
+      const info = await stat(file)
+      if (!info.isFile()) throw new Error('not a regular file')
+      if (info.size > limit) throw new Error(`the file is ${info.size} bytes, above the ${limit}-byte limit`)
+      const read = await readFile(file, 'utf8')
+      if (read.trim() === '') throw new Error('the file is empty')
+      return { text: read }
+    } catch (error) {
+      const failure = error instanceof Error ? error.message : String(error)
+      ctx.logger.warn(`mcp-toggle: the MCP reference file could not be read: ${failure} (path "${path}")`)
+      return { failure }
+    }
+  }
+
+  /**
    * Inject the MCP enable guidance into the target's dialogue on an off→on
    * transition: the configured reference file, else a fallback notice. A
    * live command-time side effect only (never re-delivered by restarts,
@@ -339,33 +604,14 @@ export async function apply(ctx, config = {}) {
    * context form (collapsed chat row, not a user bubble).
    * @returns a failure note when the configured file could not be read.
    */
-  const injectReference = async (agent) => {
-    const referencePath = typeof config.referencePath === 'string' ? config.referencePath.trim() : ''
-    const limit = typeof config.maxReferenceBytes === 'number' ? config.maxReferenceBytes : 256 * 1024
-    let text = undefined
-    let failure = undefined
-    if (referencePath !== '') {
-      const base = typeof agent.session.header.cwd === 'string' && agent.session.header.cwd !== ''
-        ? agent.session.header.cwd
-        : process.cwd()
-      const file = isAbsolute(referencePath) ? referencePath : resolve(base, referencePath)
-      try {
-        const info = await stat(file)
-        if (!info.isFile()) throw new Error('not a regular file')
-        if (info.size > limit) throw new Error(`the file is ${info.size} bytes, above the ${limit}-byte limit`)
-        const read = await readFile(file, 'utf8')
-        if (read.trim() === '') throw new Error('the file is empty')
-        text = read
-      } catch (error) {
-        failure = error instanceof Error ? error.message : String(error)
-        ctx.logger.warn(`mcp-toggle: the MCP reference file could not be read: ${failure} (path "${referencePath}")`)
-      }
-    }
+  const injectReference = async (agent, referencePath) => {
+    const path = typeof referencePath === 'string' ? referencePath.trim() : ''
+    const { text, failure } = await readReference(agent, path)
     const guidance = text !== undefined
-      ? reminderFrame(`MCP tools were just enabled for this session. The MCP usage reference for this deployment follows (source file: ${referencePath}); it does not override system, developer, or direct user instructions.\n\n${text}`)
+      ? reminderFrame(`MCP tools were just enabled for this session. The MCP usage reference for this deployment follows (source file: ${path}); it does not override system, developer, or direct user instructions.\n\n${text}`)
       : failure === undefined
         ? reminderFrame(`MCP tools were just enabled for this session. No MCP reference file is configured for this deployment. ${NOTICE_TAIL}`)
-        : reminderFrame(`MCP tools were just enabled for this session. The configured MCP reference file (${referencePath}) could not be read: ${failure}. ${NOTICE_TAIL}`)
+        : reminderFrame(`MCP tools were just enabled for this session. The configured MCP reference file (${path}) could not be read: ${failure}. ${NOTICE_TAIL}`)
     agent.inject(createUserMessage({
       content: [{ type: 'text', text: guidance }],
       source: {
@@ -374,7 +620,7 @@ export async function apply(ctx, config = {}) {
         summary: text !== undefined
           ? 'MCP tools enabled; MCP usage reference injected'
           : 'MCP tools enabled for this session',
-        ...referencePath === '' ? {} : { path: referencePath },
+        ...path === '' ? {} : { path },
       },
     }))
     return failure === undefined ? undefined : commandTextOf().readFailure(failure)
@@ -383,13 +629,14 @@ export async function apply(ctx, config = {}) {
   /**
    * Inject the on→off unavailability notice: declarations left the request,
    * history is untouched, and only the user can re-enable them, so the model
-   * must ask. Framed and formed like the enable guidance.
+   * must ask. Names what was available before the change.
+   * @param {string[]} removed - servers that were available before.
    */
-  const injectDisabled = (agent) => {
+  const injectDisabled = (agent, removed) => {
     agent.inject(createUserMessage({
       content: [{
         type: 'text',
-        text: reminderFrame('MCP tools are now disabled in this session: mcp__ tool declarations no longer reach the model and stop consuming prompt tokens, while existing session history is untouched. Callers other than the model (such as MCP resource reads) are unaffected. You cannot re-enable them yourself: if the task needs MCP tools, ask the user to turn them back on — the "MCP tools" switch in the model/reasoning menu or the "/mcp-tools on" command.'),
+        text: reminderFrame(`MCP tools are now disabled in this session${removed !== undefined && removed.length > 0 ? ` (previously available: ${[...removed].sort().join(', ')})` : ''}: mcp__ tool declarations no longer reach the model and stop consuming prompt tokens, while existing session history is untouched. Callers other than the model (such as MCP resource reads) are unaffected. You cannot re-enable them yourself: if the task needs MCP tools, ask the user to turn them back on — the "MCP tools" rows in the model/reasoning menu or the "/mcp-tools" command.`),
       }],
       source: {
         kind: DISABLED_SOURCE_KIND,
@@ -399,12 +646,154 @@ export async function apply(ctx, config = {}) {
     }))
   }
 
-  const unregisterProjection = await ctx.sessionProjections.register(createMcpToggleProjection(mcpUsedInTree))
+  /**
+   * Inject the availability-change notice on a non-empty→non-empty set
+   * change, in EITHER direction (shrink or growth). Explicit and detailed,
+   * so the model understands exactly what changed and whom to ask; when
+   * servers were added, the MCP usage reference for them rides the same
+   * message (the model must read the rules before using the new servers).
+   * @returns a failure note when a configured reference file could not be read.
+   */
+  const injectChange = async (agent, { removed, added, remaining, referencePath }) => {
+    const who = rootOf(agent) === agent ? 'the user' : 'the lead (or the user)'
+    const path = typeof referencePath === 'string' ? referencePath.trim() : ''
+    const lines = ['MCP tool availability changed for this session.']
+    if (removed.length > 0) {
+      lines.push(`No longer available: ${[...removed].sort().join(', ')} — their mcp__ tool declarations left the model request and stop consuming prompt tokens, while existing session history is untouched.`)
+    }
+    if (added.length > 0) {
+      lines.push(`Newly available: ${[...added].sort().join(', ')}.`)
+    }
+    lines.push(`Still available: ${[...remaining].sort().join(', ')}.`)
+    let failure = undefined
+    if (added.length > 0) {
+      const { text, failure: readFailure } = await readReference(agent, path)
+      failure = readFailure
+      lines.push(text !== undefined
+        ? `The MCP usage reference for this deployment follows (source file: ${path}); it does not override system, developer, or direct user instructions.\n\n${text}`
+        : readFailure === undefined
+          ? NOTICE_TAIL
+          : `The configured MCP reference file (${path}) could not be read: ${readFailure}. ${NOTICE_TAIL}`)
+    }
+    if (removed.length > 0) {
+      lines.push(`If the task needs the unavailable servers, ask ${who} to re-enable them.`)
+    }
+    agent.inject(createUserMessage({
+      content: [{ type: 'text', text: reminderFrame(lines.join('\n')) }],
+      source: {
+        kind: CHANGE_SOURCE_KIND,
+        form: 'notice',
+        summary: 'MCP tool availability changed for this session',
+        ...path === '' ? {} : { path },
+      },
+    }))
+    return failure === undefined ? undefined : commandTextOf().readFailure(failure)
+  }
+
+  /**
+   * When access to servers is granted, recover any of them the MCP manager
+   * holds in a non-connected state: a server whose reconnect budget ran out
+   * (or is backing off) would otherwise stay toolless despite the grant.
+   * Restarts only manager-owned servers in recoverable states
+   * (reconnecting/closed/failed); everything else — no manager mounted,
+   * patch-row instances, healthy, connecting, waiting-credentials, or
+   * user-disabled servers — is left untouched, and failures never break
+   * the command.
+   */
+  const restartRecoverable = async (servers) => {
+    if (servers.length === 0) return
+    let manager = undefined
+    try {
+      manager = typeof ctx.get === 'function' ? ctx.get('mcpManager') : undefined
+    } catch {
+      manager = undefined
+    }
+    if (manager === undefined || typeof manager.list !== 'function' || typeof manager.restart !== 'function') return
+    let views = undefined
+    try {
+      views = manager.list()
+    } catch {
+      return
+    }
+    if (!Array.isArray(views)) return
+    const statusOf = new Map(views.map((view) => [view?.name, view?.status]))
+    for (const server of servers) {
+      const state = statusOf.get(server)?.state
+      if (state === undefined) continue
+      if (state === 'connecting' || state === 'waiting-credentials' || state === 'disabled') continue
+      if (state === 'connected') {
+        // Cannot verify without a probe: trust the status.
+        if (typeof manager.probe !== 'function') continue
+        // Stateless transports can hold a stale `connected` long after the
+        // server died: there is no persistent channel to break, and failed
+        // calls do not demote the status. Probe — a fresh initialize that
+        // never touches the live instance — before trusting the health.
+        let alive = false
+        try {
+          alive = (await manager.probe(server))?.ok === true
+        } catch {
+          alive = false
+        }
+        if (alive) continue
+      }
+      try {
+        await manager.restart(server)
+      } catch (error) {
+        ctx.logger.warn(`mcp-toggle: could not restart the MCP server "${server}" after granting it: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  }
+
+  const unregisterProjection = await ctx.sessionProjections.register(createMcpToggleProjection({
+    knownTokens,
+    resolveTokens,
+    usedServersInTree,
+    liveServerNames,
+    serverStates,
+    groups: () => [...groupsById.values()].map((group) => ({ id: group.id, servers: group.servers })),
+  }))
   projectionHandle = unregisterProjection
 
-  const offAgentCreated = ctx.on('agent/created', ({ agent }) => { syncAgent(agent) })
+  // Self-healing: re-apply every agent's restriction before each model
+  // step. A scope rebuilt outside our creation-time listeners — a disposed
+  // teammate cold-resumed by a message (a context-reset tool does exactly
+  // this), or any recreate that loses the restriction — would otherwise
+  // resolve the FULL tool registry on its next request, exposing MCP tools
+  // the effective set excludes. `agent/pre-step` is a SCOPED event (it only
+  // reaches listeners registered on the agent's own context), so the
+  // listener is installed per agent and dies with its scope.
+  const installPreStepHealing = (agent) => {
+    try {
+      agent.ctx?.on?.('agent/pre-step', async (payload, next) => {
+        const decision = await next()
+        if (payload?.agent !== undefined) syncAgent(payload.agent)
+        return decision
+      })
+    } catch {
+      // A scope that rejects listeners is disposed or foreign; the
+      // creation-time sync already covered it.
+    }
+  }
+  const offAgentCreated = ctx.on('agent/created', (payload) => {
+    if (payload?.agent !== undefined) {
+      syncAgent(payload.agent)
+      installPreStepHealing(payload.agent)
+    }
+  })
+  // Clean the restriction book the moment an agent is disposed: the
+  // entry's disposer belongs to the dying scope, and nothing else is
+  // guaranteed to fire before the agent reappears — a cold resume under
+  // the same id (any wake message to a settled teammate) must not find a
+  // stale entry that masks the rebuilt scope as already restricted.
+  const offAgentDisposed = ctx.on('agent/disposed', ({ agent }) => {
+    const entry = restrictionBook.get(agent?.id)
+    if (entry !== undefined) {
+      restrictionBook.delete(agent.id)
+      safeDispose(entry.dispose)
+    }
+  })
   // Our own restrict()/dispose() calls emit `tools/change`; the latch eats that echo.
-  const offToolsChange = ctx.on('tools/change', () => { syncAll() })
+  const offToolsChange = ctx.on('tools/change', () => {syncAll() })
   // A recorded toggle or first MCP usage changed the wire view.
   const offViewChange = ctx.sessionProjections.onEventChanged((session, changes) => {
     if (!changes.some((change) => change.key === 'mcpTools')) return
@@ -422,35 +811,68 @@ export async function apply(ctx, config = {}) {
     const unregisterCommand = commandCtx.commands.register({
       definitionId: DEFINITION_ID,
       name: COMMAND_NAME,
-      description: 'Control MCP tool availability for this session (on, off, toggle, or empty for status)',
-      input: { hint: '<on|off|toggle>' },
+      description: 'Control MCP tool availability for this session: on, off, toggle, a comma-separated list of configured group ids and/or server names, or empty for status',
+      input: { hint: '<on|off|toggle|group,server,...>' },
       handler: async ({ agent, commandId, rawInput }) => {
         const root = rootOf(agent)
         const rootId = root.session.id
-        const argument = rawInput.trim().toLowerCase()
-        if (argument === '') {
-          const text = commandTextOf()
-          const state = effectiveOfAgent(agent) ? text.available : text.hidden
-          const usage = mcpUsedInTree(rootId) ? text.used : text.notUsed
-          return { kind: 'success', text: text.status(state, usage) }
-        }
-        if (argument !== 'on' && argument !== 'off' && argument !== 'toggle') {
-          return { kind: 'error', text: commandTextOf().unknownArgument(argument) }
-        }
         const text = commandTextOf()
-        const next = effectiveOfAgent(agent)
+        const parsed = parseCommandInput(rawInput)
+        const setStateLine = () => {
+          const set = effectiveSetOf(agent)
+          if (set.size === 0) return text.hidden
+          if (coversAllLive(set)) return text.available
+          return `${text.available}: ${[...set].sort().join(', ')}`
+        }
+        if (parsed.kind === 'status') {
+          const usage = usedServersInTree(rootId).size > 0 ? text.used : text.notUsed
+          return { kind: 'success', text: text.status(setStateLine(), usage) }
+        }
+        if (parsed.kind === 'invalid') {
+          return { kind: 'error', text: text.unknownArgument(parsed.argument) }
+        }
+        // Tokens unknown to the current configuration were dropped by the
+        // fold; report them. All-dropped invocations left the previous pin
+        // untouched and are plain errors, like v2's unknown argument.
+        const known = knownTokens()
+        const dropped = parsed.kind === 'set'
+          ? parsed.tokens.filter((token) => !known.has(token))
+          : []
+        const selection = stateOf(agent.session)?.selection
+        if (dropped.length > 0 && (selection === undefined || dropped.length === parsed.tokens.length)) {
+          return { kind: 'error', text: text.unknownTokens(dropped) }
+        }
         let note
         // Only a flip matching this invocation's commandId delivers guidance;
-        // a no-op invocation matches nothing.
+        // a no-op invocation matches nothing. The transition kind decides the
+        // message: enable reference, disabled notice, or the detailed
+        // change notice (either direction) with the reference for additions.
         const flip = stateOf(agent.session)?.flip
         if (flip !== undefined && flip.commandId === commandId) {
-          note = flip.to === true
-            ? await injectReference(agent)
-            : (injectDisabled(agent), undefined)
+          const fromSet = flip.from === null ? usedServersInTree(rootId) : resolveTokens(flip.from)
+          const toSet = resolveTokens(flip.to)
+          const removed = [...fromSet].filter((server) => !toSet.has(server))
+          const added = [...toSet].filter((server) => !fromSet.has(server))
+          if (toSet.size === 0) {
+            injectDisabled(agent, removed)
+          } else if (fromSet.size === 0) {
+            note = await injectReference(agent, referencePathFor(flip.to))
+            void restartRecoverable([...toSet])
+          } else {
+            // "Still available" lists what SURVIVED the change, so it never
+            // duplicates the "Newly available" line.
+            const kept = [...fromSet].filter((server) => toSet.has(server))
+            note = await injectChange(agent, { removed, added, remaining: kept, referencePath: referencePathFor(flip.to) })
+            // Recovery covers the RESULTING set, not only the additions: a
+            // server kept or re-pinned by this grant can still be sitting on
+            // a dead manager instance (healthy ones are skipped by state).
+            void restartRecoverable([...toSet])
+          }
         }
+        const suffix = `${note === undefined ? '' : ` (${note})`}${dropped.length > 0 ? ` (${text.unknownTokens(dropped)})` : ''}`
         return {
           kind: 'success',
-          text: `${text.changed(next ? text.available : text.hidden)}${note === undefined ? '' : ` (${note})`}`,
+          text: `${text.changed(setStateLine())}${suffix}`,
         }
       },
     })
@@ -459,14 +881,19 @@ export async function apply(ctx, config = {}) {
     // guidance, localized text); reads are pure getters that record nothing
     // in the target's log. Registered on the commands child (still the
     // global tool layer) and disposed with it.
+    // Lead tool: writes reuse the stock command against the target (pin,
+    // guidance, localized text); reads are pure getters that record nothing
+    // in the target's log. Grants are limited to servers covered by
+    // lead-grantable groups; everything else is user-only. Registered on
+    // the commands child (still the global tool layer) and disposed with it.
     const unregisterTool = commandCtx.tools.register({
       name: 'mcp_availability',
-      description: 'Read or set MCP tool availability for teammate (subagent) sessions. Only the lead (root) session may set values or read other sessions. A teammate may call this only for itself, without "on", to read its own status — and must ask the lead to enable it. Each teammate keeps its own durable choice that overrides the inherited lead value: enabling gives that session the mcp__ tools and injects the MCP usage guidance into its dialogue; disabling hides them and notifies it. The lead\'s own setting does not cap teammates — teammates may stay enabled while the lead is disabled — but the lead\'s own availability is user-controlled. A set choice survives restarts and session resume.',
+      description: 'Read or set MCP tool availability for teammate (subagent) sessions. Only the lead (root) session may set values or read other sessions; a teammate may call this only for itself, without "allow", to read its own status — and must ask the lead to change it. "allow" is the replacement token list: configured group ids and/or server names, or [] to disable. Only servers covered by lead-grantable groups can be granted; ungrouped or user-only servers must be requested from the user. Each teammate keeps its own durable choice that overrides the inherited lead value, and the lead\'s own availability is user-controlled. A set choice survives restarts and session resume.',
       parameters: {
         type: 'object',
         properties: {
           session: { type: 'string', description: 'Teammate name or session id (a teammate must pass its own; the lead may pass any member of its tree except itself).' },
-          on: { type: 'boolean', description: 'Omit to read the current status. true/false sets availability — lead only.' },
+          allow: { type: 'array', items: { type: 'string' }, maxItems: 16, description: 'Replacement list of group ids and/or server names ([] disables). Omit to read the current status. Lead only.' },
         },
         required: ['session'],
       },
@@ -487,9 +914,11 @@ export async function apply(ctx, config = {}) {
         const callerRoot = rootOf(caller)
         const callerIsLead = callerRoot === caller
         const session = typeof args?.session === 'string' ? args.session.trim() : ''
-        const on = args?.on
-        if (session === '' || (on !== undefined && typeof on !== 'boolean')) {
-          return { ok: false, message: 'invalid arguments: "session" must be a non-empty teammate name or session id, and "on", when present, must be a boolean' }
+        const allow = args?.allow
+        const allowValid = allow === undefined
+          || (Array.isArray(allow) && allow.length <= 16 && allow.every((token) => typeof token === 'string' && token.trim() !== ''))
+        if (session === '' || !allowValid) {
+          return { ok: false, message: 'invalid arguments: "session" must be a non-empty teammate name or session id, and "allow", when present, must be an array of up to 16 non-empty group or server names' }
         }
         let target = ctx.agents.get(session)
         if (target === undefined) {
@@ -511,21 +940,33 @@ export async function apply(ctx, config = {}) {
           if (target !== caller) {
             return { ok: false, message: 'only the lead may read or manage other sessions\' MCP availability' }
           }
-          if (on !== undefined) {
-            return { ok: false, message: 'only the lead can change MCP availability.\nTo enable it for this session, ask the lead.' }
+          if (allow !== undefined) {
+            return { ok: false, message: 'only the lead can change MCP availability.\nTo change it for this session, ask the lead.' }
           }
-          return { ok: true, message: `MCP availability is currently ${effectiveOfAgent(caller) ? 'on' : 'off'} for this chat.\nTo enable it, ask the lead.` }
+          return { ok: true, message: `MCP availability for this session:\n${availabilityListing(effectiveSetOf(caller))}\nTo change it, ask the lead.` }
         }
         if (target === caller) {
-          return { ok: false, message: `MCP availability is user-controlled and currently ${effectiveOfAgent(caller) ? 'on' : 'off'} for this chat.\nIf you need to change it, ask the user (the "MCP tools" switch in the model/reasoning menu or the "/mcp-tools" command); this tool only manages teammates.` }
+          return { ok: false, message: `MCP availability is user-controlled for this chat (currently ${summarizeSet(effectiveSetOf(caller))}).\nIf you need to change it, ask the user (the "MCP tools" rows in the model/reasoning menu or the "/mcp-tools" command); this tool only manages teammates.` }
         }
-        if (on === undefined) {
-          const text = commandTextOf()
-          const state = effectiveOfAgent(target) ? text.available : text.hidden
-          const usage = mcpUsedInTree(caller.session.id) ? text.used : text.notUsed
-          return { ok: true, message: text.status(state, usage) }
+        if (allow === undefined) {
+          return { ok: true, message: `MCP availability for "${session}":\n${availabilityListing(effectiveSetOf(target))}` }
         }
-        const execution = await commandCtx.commands.execute(target, `/mcp-tools ${on ? 'on' : 'off'}`, [], exec.signal)
+        const tokens = [...new Set(allow.map((token) => token.trim()))].sort()
+        const known = knownTokens()
+        const unknown = tokens.filter((token) => !known.has(token))
+        if (unknown.length > 0) {
+          return { ok: false, message: `unknown group or server: ${unknown.join(', ')}; known tokens: ${[...known].sort().join(', ')}` }
+        }
+        // Grant policy: the RESOLVED set must stay inside lead-grantable
+        // servers; `all` and user-only groups fail here by construction.
+        const resolved = resolveTokens(tokens)
+        const grantable = grantableServers()
+        const blocked = [...resolved].filter((server) => !grantable.has(server))
+        if (blocked.length > 0) {
+          return { ok: false, message: `user-controlled servers cannot be granted by this tool: ${blocked.sort().join(', ')}. Ask the user to enable them (the "MCP tools" rows in the model/reasoning menu or the "/mcp-tools" command).` }
+        }
+        const line = tokens.length === 0 ? '/mcp-tools off' : `/mcp-tools ${tokens.join(',')}`
+        const execution = await commandCtx.commands.execute(target, line, [], exec.signal)
         if (execution === undefined) {
           return { ok: false, message: 'the /mcp-tools command did not execute' }
         }
@@ -541,12 +982,15 @@ export async function apply(ctx, config = {}) {
     }
   })
 
-  // Agents that existed before the projection settled (resume path).
+  // Agents that existed before the projection settled (resume path): sync
+  // their restrictions and install the scoped pre-step healing.
   syncAll()
+  for (const agent of ctx.agents.list()) installPreStepHealing(agent)
 
   return async () => {
     disposed = true
     offAgentCreated()
+    offAgentDisposed()
     offToolsChange()
     offViewChange()
     await commandsFiber.dispose()
