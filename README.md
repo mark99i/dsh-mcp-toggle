@@ -8,7 +8,9 @@ which have no model menu.
 
 - **Default value** is derived from the session itself: the set of MCP
   servers whose tools (`mcp__…`) were used in it — a brand-new chat starts
-  with nothing available.
+  with nothing available. For a tree the default is the ROOT's own usage:
+  a grant to a teammate (and the teammate's use of it) never defaults the
+  lead or a sibling on — explicit grants stay explicit.
 - **An explicit toggle is pinned to the chat**: every `/mcp-tools`
   invocation is durably recorded by the stock command executor as a
   `command/run` event in the receiving session's log, and the value is
@@ -91,7 +93,11 @@ Install: **Plugins → Add plugin** and paste
 `https://github.com/mark99i/dsh-mcp-toggle` — or, in the Discover tab
 (requires the plugin-market bundle), add the index source
 `https://raw.githubusercontent.com/mark99i/dsh-mcp-toggle/main/market/index.json`
-and install from there. Details in [docs/DETAIL.md](docs/DETAIL.md); русский
+and install from there. The package declares its runtime dependencies
+(`@deepseek-ai/schemastery`, `zod`), so a plugin install pulls them
+automatically; for a local folder (link) install, run `pnpm install` once
+inside the checkout — Node resolves a symlinked package's dependencies from
+its real path. Details in [docs/DETAIL.md](docs/DETAIL.md); русский
 краткий обзор — [README.ru.md](README.ru.md).
 
 Tests: `npm test` (pure projection logic + a host-side integration run on a

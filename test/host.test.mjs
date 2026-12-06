@@ -1459,3 +1459,51 @@ test("host apply: a growth notice prefers the added servers' group reference", a
 		await disposePlugin();
 	}
 });
+
+test("host apply: a teammate's granted usage never defaults the lead or a sibling on", async () => {
+	world = makeWorld();
+	const projections = projectionRegistry();
+	const root = makeAgent("s-lead16", makeSession("s-lead16"));
+	const cat = makeAgent("s-cat16", makeSession("s-cat16"), root);
+	const dog = makeAgent("s-dog16", makeSession("s-dog16"), root);
+	world.agents.set(root.id, root);
+	world.agents.set(cat.id, cat);
+	world.agents.set(dog.id, dog);
+	world.names.set("cat", "s-cat16");
+	world.names.set("dog", "s-dog16");
+	world.commit = (session, event) => projections.commit(session, event);
+	world.context = makeContext(projections);
+
+	const disposePlugin = await host.apply(world.context, {
+		groups: [{ id: "g", servers: ["srv"], leadGrantable: true }],
+	});
+	try {
+		// The lead grants srv to the teammate; the teammate USES it.
+		const granted = await leadTool().execute({ session: "cat", allow: ["srv"] }, { agent: root, signal: new AbortController().signal });
+		assert.equal(granted.ok, true);
+		world.commit(cat.session, {
+			type: "tool/call",
+			data: { turn: 1, step: 1, callId: "c1", name: "mcp__srv__one", arguments: "{}" },
+		});
+		// Observe the effective sets through the restrictions: deny-all-mcp
+		// means the effective set is empty for that agent.
+		const denyOf = (id) => world.restrictions.filter((entry) => entry.agentId === id).at(-1)?.deny;
+		// The lead's own log records no usage and no pin: its fallback is its
+		// OWN usage — empty. The teammate's usage must not leak upward.
+		assert.deepEqual(denyOf(root.id), ["mcp__srv__one"], "the lead stays off");
+		// A sibling without a pin inherits the ROOT's default, not cat's usage.
+		assert.deepEqual(denyOf(dog.id), ["mcp__srv__one"], "the sibling stays off");
+		// The pinned teammate keeps its explicit grant: unrestricted.
+		assert.equal(world.restrictions.some((entry) => entry.agentId === cat.id), false, "the pinned teammate is unrestricted");
+		// The lead's own usage still defaults it on (no ceiling change): the
+		// restriction disappears after the lead itself uses the server.
+		world.commit(root.session, {
+			type: "tool/call",
+			data: { turn: 1, step: 1, callId: "c2", name: "mcp__srv__one", arguments: "{}" },
+		});
+		const rootEntries = world.restrictions.filter((entry) => entry.agentId === root.id);
+		assert.equal(rootEntries.every((entry) => entry.deny.length === 0), true, "the lead's own usage defaults it on");
+	} finally {
+		await disposePlugin();
+	}
+});

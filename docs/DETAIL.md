@@ -354,6 +354,12 @@ the usage-derived default (no explicit toggle) never trigger a delivery.
   `mcp__` tool the chat's effective set excludes. Compute failures inside
   the reconciler are caught and logged, never crashing the listener
   chain.
+- **Root-only usage default**: the usage-derived fallback for any agent
+  without a pin is the ROOT's OWN session usage — never other tree members'.
+  A lead that grants a server to a teammate (the teammate then uses it)
+  stays off by default, and so does every unpinned sibling; the lead's own
+  usage still defaults it on. Children without pins inherit the root's
+  default, keeping lead-to-teammate inheritance intact.
 - **Grant recovery**: every transition's RESULTING set — not only its
   additions, so a server kept or re-pinned by the grant is covered too —
   is checked against the mounted MCP manager (when present). A

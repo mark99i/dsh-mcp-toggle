@@ -60,3 +60,26 @@ test("the patch file names this package exactly once", async () => {
 	assert.match(patch, /name: 'dsh-mcp-toggle'/);
 	assert.equal(patch.match(/- id:/g)?.length, 1);
 });
+
+test("every bare import in the host modules is a declared dependency", async () => {
+	const { readFile } = await import("node:fs/promises");
+	const root = path.join(path.dirname(new URL(import.meta.url).pathname), "..");
+	const manifest = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
+	const declared = new Set(Object.keys(manifest.dependencies ?? {}));
+	// Host-provided at runtime by the DSH plugin loader (an installation
+	// package), plus Node builtins and relative imports: not ours to declare.
+	const hostProvided = (specifier) => specifier.startsWith("@deepseek-ai/dsh-");
+	const bare = (specifier) =>
+		!specifier.startsWith(".") && !specifier.startsWith("/") && !specifier.startsWith("node:") && !hostProvided(specifier);
+	const missing = [];
+	for (const file of ["index.js", "projection.js"]) {
+		const source = await readFile(path.join(root, file), "utf8");
+		const specifiers = [...source.matchAll(/(?:^|\n)\s*import\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/g)]
+			.map((match) => match[1])
+			.filter(bare);
+		for (const specifier of specifiers) {
+			if (!declared.has(specifier)) missing.push(`${file} imports "${specifier}" but package.json dependencies omit it`);
+		}
+	}
+	assert.deepEqual(missing, [], `undeclared runtime dependencies:\n${missing.join("\n")}`);
+});

@@ -1,6 +1,6 @@
 {
   "name": "dsh-mcp-toggle",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "type": "module",
   "description": "Per-session MCP tool availability toggle for DeepSeek Harness: a model-menu switch plus /mcp-tools command, defaulting to whether the session used MCP tools",
   "license": "MIT",
@@ -28,6 +28,10 @@
     "README.ru.md",
     "LICENSE"
   ],
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.19.0",
+    "zod": "4.6.7"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

@@ -1,8 +1,8 @@
-// Test-only module-resolution shim. The plugin imports @deepseek-ai/* packages
-// that the DSH plugin loader resolves against the DSH installation, and zod
-// that the profile installs; plain `node --test` started from this project
-// directory cannot see them, so this hook maps those specifiers into the DSH
-// installation. The harness itself never loads this file.
+// Test-only module-resolution shim. The plugin's runtime dependencies
+// (@deepseek-ai/schemastery and zod) are declared in package.json and installed
+// into this project's node_modules by `pnpm install`; this hook lets `npm test`
+// also run from a bare checkout without that install by mapping the specifiers
+// into the DSH installation. The harness itself never loads this file.
 //
 // The installation's node_modules directory comes from the DSH_MODULES
 // environment variable when set (a checkout or a different install prefix);
@@ -63,8 +63,8 @@ function packageFile(pkgDir, subpath) {
 
 registerHooks({
 	resolve(specifier, context, nextResolve) {
-		// zod is a real dependency installed into the profile at deploy time;
-		// for tests it resolves from the DSH installation copy.
+		// zod is a declared dependency resolved from this project's node_modules
+		// when installed; a bare checkout falls back to the DSH installation copy.
 		if (specifier === "zod") {
 			const zodDir = path.join(DSH_MODULES, "zod");
 			return nextResolve(pathToFileURL(path.join(zodDir, packageEntry(zodDir))).href, context);

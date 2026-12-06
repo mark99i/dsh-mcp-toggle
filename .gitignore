@@ -7,3 +7,6 @@ npm-debug.log*
 # OS noise.
 .DS_Store
 Thumbs.db
+
+# Local install lockfile (the distributed package resolves from package.json).
+pnpm-lock.yaml

@@ -397,15 +397,18 @@ export async function apply(ctx, config = {}) {
   }
 
   /**
-   * Servers used by any live member of the root's tree; subagent tool calls
-   * live in the children's own session logs, so the default inspects every
-   * live tree member.
+   * The usage-derived default for a tree: the ROOT's OWN session usage only.
+   * A grant to a teammate must not leak upward (the lead never granted
+   * itself anything) or sideways (a sibling never granted anything):
+   * children without pins inherit the root's default — its own usage or
+   * its pin — never other members' usage.
    */
   const usedServersInTree = (rootId) => {
     const out = new Set()
     for (const agent of ctx.agents.list()) {
       const root = rootOf(agent)
       if (root.session.id !== rootId) continue
+      if (agent !== root) continue
       for (const server of stateOf(agent.session)?.usedServers ?? []) out.add(server)
     }
     return out
