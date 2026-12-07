@@ -365,16 +365,23 @@ the usage-derived default (no explicit toggle) never trigger a delivery.
   teammate's use of it) never defaults the lead, a sibling, or a later
   teammate on. Every server a teammate may use is granted explicitly into
   its session.
-- **Fail-closed reconciliation**: when the effective set cannot be derived
-  (a cold resume announces the agent before `subagents.rootOf()` reports
-  its activation, and the lookup throws), the plugin denies EVERY live MCP
-  tool instead of skipping the sync. Teammates are disposed after each turn
-  and rebuilt on wake, so this window recurs; failing open left the first
-  request after every wake unrestricted — the whole MCP registry leaked for
-  one request, then the pre-step healing restricted the next one (visible
-  as MCP tools flapping on every wake). The tree lookup is strict for this
-  reason: swallowing it as "this agent is its own root" would fall through
-  to the agent's own usage and resurrect servers it once used.
+- **Deterministic sets on the first pass after a wake**: the root/child
+  classification comes from the Session HEADER (`origin: 'subagent'` for a
+  delegation child; absent for a top-level chat or an ordinary fork) and is
+  stored in the projection state, so it is correct the instant a resumed
+  agent is announced. The subagents manager has NOT registered the
+  activation at `agent/created`, so any manager-based root lookup fails for
+  every wake; asking it there (and swallowing the failure as "this agent is
+  its own root") previously fell through to the agent's own usage and
+  recomputed a DIFFERENT tool set for the first request after each wake —
+  the whole registry leaked for one request, then the pre-step healing
+  restricted the next. That is not only a leak: every flip rewrites the
+  request's tool list and invalidates the provider prompt cache.
+- **Fail-closed as the last resort only**: the projection state read used
+  for the availability computation is strict; if it ever fails, the plugin
+  denies EVERY live MCP tool for that pass (never a partially wrong set),
+  and the next readable pass restores the true set. With the header-derived
+  classification this path does not fire on normal resumes.
 - **Grant recovery**: every transition's RESULTING set — not only its
   additions, so a server kept or re-pinned by the grant is covered too —
   is checked against the mounted MCP manager (when present). A

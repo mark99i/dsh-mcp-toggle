@@ -17,6 +17,9 @@ function makeSession(id, events = [], inheritedEventCount = 0) {
 
 /** Agent with its own scoped context whose restrict() records denials. */
 function makeAgent(id, session, root = undefined) {
+	// The Session header is the durable root/child classification the plugin
+	// reads (agent/session resume never loses it).
+	if (root !== undefined) session.header.origin = "subagent";
 	const agent = {
 		id,
 		session,
@@ -64,8 +67,8 @@ function makeWorld() {
 		names: new Map(),
 		/** Optional fake mcpManager service; undefined means not mounted. */
 		mcpManager: undefined,
-		/** Agent ids whose subagents.rootOf throws (a cold-resume window). */
-		rootOfThrows: new Set(),
+		/** Session ids whose projection state read throws (strict-read failure). */
+		stateOfThrows: new Set(),
 		registeredProjections: [],
 		restrictions: [],
 		disposedRestrictions: [],
@@ -121,7 +124,10 @@ function projectionRegistry() {
 			definitions.push(definition);
 			world.registeredProjections.push(definition);
 			return {
-				stateOf: (session) => cellOf(definition, session).state,
+				stateOf: (session) => {
+					if (world.stateOfThrows?.has(session?.id)) throw new Error("projection state is unreadable");
+					return cellOf(definition, session).state;
+				},
 				async dispose() { world.projectionDisposed = true },
 			};
 		},
@@ -167,10 +173,7 @@ function makeContext(projections) {
 		sessionProjections: projections,
 		agents: { list: () => [...world.agents.values()], get: (id) => world.agents.get(id) },
 		subagents: {
-			rootOf: (agent) => {
-				if (world.rootOfThrows?.has(agent?.id)) throw new Error("agent has no active runtime owner");
-				return agent.root ?? agent;
-			},
+			rootOf: (agent) => agent.root ?? agent,
 			async resolveName(caller, name, signal) {
 				const id = world.names.get(name);
 				const target = id === undefined ? undefined : world.agents.get(id);
@@ -1530,13 +1533,12 @@ test("host apply: an unreadable effective set fails closed (deny all live MCP)",
 		});
 		assert.equal(world.restrictions.some((entry) => entry.agentId === root.id), false);
 
-		// A scope rebuild (cold resume) disposes the old scope's restriction,
-		// and the creation-time sync hits the resume window where the tree
-		// lookup throws. The plugin must deny every live MCP tool (fail
-		// CLOSED) instead of leaving the rebuild unrestricted for its first
-		// request — the flapping leak.
+		// A scope rebuild (cold resume) disposes the old scope's restriction.
+		// If the projection state is unreadable at that moment, the plugin
+		// must deny every live MCP tool (fail CLOSED) rather than computing a
+		// different set; the next readable sync restores the true one.
 		world.emit("agent/disposed", { agent: root });
-		world.rootOfThrows = new Set([root.id]);
+		world.stateOfThrows = new Set([root.session.id]);
 		const resumed = makeAgent(root.id, root.session);
 		world.agents.set(resumed.id, resumed);
 		world.emit("agent/created", { agent: resumed });
@@ -1545,11 +1547,20 @@ test("host apply: an unreadable effective set fails closed (deny all live MCP)",
 		assert.deepEqual(entry.deny, ["mcp__srv__one"]);
 		assert.match(world.warnings.join("; "), /denying all MCP tools for now/);
 
-		// Once the lookup works again, the true (usage-derived ON) set returns.
-		world.rootOfThrows = new Set();
+		// Once the state is readable again, the true (usage-derived ON) set returns.
+		world.stateOfThrows = new Set();
 		world.emit("tools/change");
 		assert.equal(world.restrictions.some((item) => item.agentId === root.id), false);
+
+		// The resumed scope computes the EXACT set on the first pass: no
+		// transient deny-all and no leak — the prompt cache stays valid.
+		world.emit("agent/disposed", { agent: resumed });
+		const resumedAgain = makeAgent(root.id, root.session);
+		world.agents.set(resumedAgain.id, resumedAgain);
+		world.emit("agent/created", { agent: resumedAgain });
+		assert.equal(world.restrictions.some((item) => item.agentId === root.id), false, "accurate at the first pass");
 	} finally {
 		await disposePlugin();
 	}
 });
+

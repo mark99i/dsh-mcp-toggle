@@ -118,6 +118,8 @@ const stateSchema = z.object({
   sessionId: z.string().min(1),
   inheritedEventCount: z.number().int().nonnegative(),
   usedServers: z.array(z.string()),
+  /** Whether the session is a tree root (a top-level chat or an ordinary fork). */
+  isTreeRoot: z.boolean(),
   selection: z.array(z.string()).optional(),
   flip: flipSchema.optional(),
 }).strict()
@@ -198,7 +200,6 @@ function arraysEqual(left, right) {
  * @typedef {object} ProjectionHost
  * @property {() => Set<string>} knownTokens - accepted pin tokens.
  * @property {(tokens: string[]) => Set<string>} resolveTokens - tokens to server names.
- * @property {(rootSessionId: string) => Set<string>} usedServersInTree - usage default.
  * @property {() => Set<string>} liveServerNames - every live MCP server.
  * @property {() => Map<string, string>} [serverStates] - per manager-fleet
  *   server, its runtime state (live read; optional for older hosts).
@@ -217,10 +218,18 @@ export function createMcpToggleProjection(host) {
   let cachedView = undefined
   return {
     key: 'mcpTools',
-    stateVersion: 3,
+    stateVersion: 4,
     stateSchema,
     init(header, inheritedEventCount = 0) {
-      return { sessionId: header.id, inheritedEventCount, usedServers: [] }
+      return {
+        sessionId: header.id,
+        inheritedEventCount,
+        usedServers: [],
+        // Durable and available the instant a resumed agent is announced:
+        // delegation children carry `origin: 'subagent'`, top-level chats and
+        // ordinary forks do not.
+        isTreeRoot: header.origin !== 'subagent',
+      }
     },
     apply,
     wire: {
@@ -230,7 +239,9 @@ export function createMcpToggleProjection(host) {
       view(state) {
         const available = state.selection !== undefined
           ? host.resolveTokens(state.selection)
-          : host.usedServersInTree(state.sessionId)
+          : state.isTreeRoot
+            ? new Set(state.usedServers)
+            : new Set()
         const live = [...host.liveServerNames()].sort()
         const servers = {}
         for (const name of live) servers[name] = available.has(name)

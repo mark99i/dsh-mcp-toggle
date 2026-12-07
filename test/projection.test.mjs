@@ -148,21 +148,42 @@ test("view reports per-server availability, raw tokens, and groups", () => {
 	const host = {
 		knownTokens: () => new Set(["all", "w-latest", "srv", "other"]),
 		resolveTokens: (tokens) => new Set(tokens.flatMap((token) => (token === "all" ? ["srv", "other"] : token === "w-latest" ? ["srv"] : [token]))),
-		usedServersInTree: () => new Set(["srv"]),
 		liveServerNames: () => new Set(["srv", "other"]),
 		groups: () => [{ id: "w-latest", servers: ["srv"] }],
 	};
 	const definition = createMcpToggleProjection(host);
 	const state = definition.init({ id: "session-1" });
+	// A tree root defaults to its OWN recorded usage (srv was used).
 	assert.deepEqual(definition.wire.view(state), {
-		servers: { other: false, srv: true },
+		servers: { other: false, srv: false },
 		used: [],
 		groups: [{ id: "w-latest", servers: ["srv"] }],
 	});
-	const pinned = definition.apply(state, run("w-latest, ghost", 0, "cmd-v-1"));
+	const usedState = definition.apply(state, {
+		type: "tool/call",
+		seq: 0,
+		data: { turn: 1, step: 1, callId: "c0", name: "mcp__srv__one", arguments: "{}" },
+	});
+	assert.deepEqual(definition.wire.view(usedState), {
+		servers: { other: false, srv: true },
+		used: ["srv"],
+		groups: [{ id: "w-latest", servers: ["srv"] }],
+	});
+	// A delegation child never inherits that default: own pin or nothing.
+	const childDefinition = createMcpToggleProjection(host);
+	const childState = childDefinition.apply(
+		childDefinition.init({ id: "session-2", origin: "subagent" }),
+		{ type: "tool/call", seq: 0, data: { turn: 1, step: 1, callId: "c1", name: "mcp__srv__one", arguments: "{}" } },
+	);
+	assert.deepEqual(childDefinition.wire.view(childState), {
+		servers: { other: false, srv: false },
+		used: ["srv"],
+		groups: [{ id: "w-latest", servers: ["srv"] }],
+	});
+	const pinned = definition.apply(usedState, run("w-latest, ghost", 0, "cmd-v-1"));
 	assert.deepEqual(definition.wire.view(pinned), {
 		servers: { other: false, srv: true },
-		used: [],
+		used: ["srv"],
 		tokens: ["w-latest"],
 		groups: [{ id: "w-latest", servers: ["srv"] }],
 	});
@@ -175,7 +196,6 @@ test("state and view schemas validate persisted state strictly", async () => {
 	const host = {
 		knownTokens: () => new Set(["all"]),
 		resolveTokens: () => new Set(),
-		usedServersInTree: () => new Set(),
 		liveServerNames: () => new Set(),
 		groups: () => [],
 	};
@@ -183,7 +203,7 @@ test("state and view schemas validate persisted state strictly", async () => {
 	const state = definition.apply(definition.init({ id: "s" }), run("on", 0, "cmd-s-1"));
 	definition.stateSchema.parse(state);
 	definition.wire.viewSchema.parse(definition.wire.view(state));
-	assert.equal(definition.stateVersion, 3);
+	assert.equal(definition.stateVersion, 4);
 	assert.equal(CHANGE_SOURCE_KIND, "mcp-toggle/change");
 	assert.throws(() => definition.stateSchema.parse({ ...state, selection: true }));
 	assert.throws(() => definition.stateSchema.parse({ ...state, extra: 1 }));
@@ -194,7 +214,6 @@ test("view carries manager-fleet runtime states for dead marking", async () => {
 	const host = {
 		knownTokens: () => new Set(["all", "srv", "gone", "ok"]),
 		resolveTokens: (tokens) => new Set(tokens.filter((token) => token !== "all")),
-		usedServersInTree: () => new Set(),
 		liveServerNames: () => new Set(["srv", "gone", "ok"]),
 		serverStates: () => states,
 		groups: () => [],

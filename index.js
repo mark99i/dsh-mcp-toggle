@@ -262,6 +262,16 @@ export async function apply(ctx, config = {}) {
     }
   }
 
+  /**
+   * Whether this agent leads its own tree. The Session header carries the
+   * durable classification (`origin: 'subagent'` for a delegation child, absent
+   * for a top-level chat or an ordinary fork), so this answers correctly the
+   * moment a resumed agent is announced — the subagents manager has not
+   * registered the activation yet at `agent/created`, and asking it there
+   * fails for every wake.
+   */
+  const isTreeRoot = (agent) => agent?.session?.header?.origin !== 'subagent'
+
   /** Projection state of one session; undefined until the handle settles or on lookup failure. */
   const stateOf = (session) => {
     if (projectionHandle === undefined || session === undefined) return undefined
@@ -270,6 +280,19 @@ export async function apply(ctx, config = {}) {
     } catch {
       return undefined
     }
+  }
+
+  /**
+   * STRICT projection read for the availability computation: an unreadable
+   * state must surface (the reconciler then fails closed for this pass)
+   * instead of masquerading as "no pin", which would recompute a different
+   * tool set and invalidate the prompt cache.
+   */
+  const stateStrict = (session) => {
+    if (projectionHandle === undefined || session === undefined) {
+      throw new Error('the mcpTools projection is not registered yet')
+    }
+    return projectionHandle.stateOf(session)
   }
 
   /**
@@ -397,19 +420,6 @@ export async function apply(ctx, config = {}) {
   }
 
   /**
-   * The root's OWN session usage. Only the tree root has a usage-derived
-   * default; teammates never inherit it (see effectiveSetOf).
-   */
-  const usedServersInTree = (rootId) => {
-    const out = new Set()
-    for (const agent of ctx.agents.list()) {
-      if (agent.session.id !== rootId) continue
-      for (const server of stateOf(agent.session)?.usedServers ?? []) out.add(server)
-    }
-    return out
-  }
-
-  /**
    * Effective MCP availability for one agent as a set of server names.
    * Each chat is its own authority: its own pinned token list, else — for the
    * tree ROOT only — its own usage-derived default. Teammates NEVER inherit
@@ -421,19 +431,20 @@ export async function apply(ctx, config = {}) {
    */
   const effectiveSetOf = (agent) => {
     if (agent === undefined) return new Set()
-    const own = stateOf(agent.session)?.selection
-    if (own !== undefined) return resolveTokens(own)
-    // STRICT tree lookup: a cold resume announces the agent before its
-    // activation settles, and subagents.rootOf() throws for that window.
-    // Swallowing it as "this agent is its own root" would fall through to the
-    // agent's OWN usage — for a teammate that once used a server through an
-    // earlier grant, that resurrects the server and leaves the rebuilt scope
-    // unrestricted for the first request (the wake-time flapping leak).
-    // Let the failure surface: the caller then fails closed (deny all MCP).
-    const root = ctx.subagents.rootOf(agent)
-    if (root !== agent) return new Set()
-    return usedServersInTree(root.session.id)
+    const state = stateStrict(agent.session)
+    const selection = state?.selection
+    if (selection !== undefined) return resolveTokens(selection)
+    // Teammates hold what their own session pins, never the lead's choice.
+    if (!isTreeRoot(agent)) return new Set()
+    return new Set(state?.usedServers ?? [])
   }
+
+  /**
+   * The usage-derived default of the chat in question: the ROOT's own usage,
+   * and nothing for a teammate (no inheritance). Lenient read: used by status
+   * text and transition decisions, where a failure must not break the command.
+   */
+  const defaultSetOf = (agent) => new Set(isTreeRoot(agent) ? (stateOf(agent.session)?.usedServers ?? []) : [])
 
   /** Whether the set covers every live MCP server. */
   const coversAllLive = (set) => {
@@ -768,7 +779,6 @@ export async function apply(ctx, config = {}) {
   const unregisterProjection = await ctx.sessionProjections.register(createMcpToggleProjection({
     knownTokens,
     resolveTokens,
-    usedServersInTree,
     liveServerNames,
     serverStates,
     groups: () => [...groupsById.values()].map((group) => ({ id: group.id, servers: group.servers })),
@@ -835,8 +845,6 @@ export async function apply(ctx, config = {}) {
       description: 'Control MCP tool availability for this session: on, off, toggle, a comma-separated list of configured group ids and/or server names, or empty for status',
       input: { hint: '<on|off|toggle|group,server,...>' },
       handler: async ({ agent, commandId, rawInput }) => {
-        const root = rootOf(agent)
-        const rootId = root.session.id
         const text = commandTextOf()
         const parsed = parseCommandInput(rawInput)
         const setStateLine = () => {
@@ -846,7 +854,7 @@ export async function apply(ctx, config = {}) {
           return `${text.available}: ${[...set].sort().join(', ')}`
         }
         if (parsed.kind === 'status') {
-          const usage = usedServersInTree(rootId).size > 0 ? text.used : text.notUsed
+          const usage = defaultSetOf(agent).size > 0 ? text.used : text.notUsed
           return { kind: 'success', text: text.status(setStateLine(), usage) }
         }
         if (parsed.kind === 'invalid') {
@@ -870,7 +878,7 @@ export async function apply(ctx, config = {}) {
         // change notice (either direction) with the reference for additions.
         const flip = stateOf(agent.session)?.flip
         if (flip !== undefined && flip.commandId === commandId) {
-          const fromSet = flip.from === null ? usedServersInTree(rootId) : resolveTokens(flip.from)
+          const fromSet = flip.from === null ? defaultSetOf(agent) : resolveTokens(flip.from)
           const toSet = resolveTokens(flip.to)
           const removed = [...fromSet].filter((server) => !toSet.has(server))
           const added = [...toSet].filter((server) => !fromSet.has(server))
