@@ -23,11 +23,13 @@ to the model in this session. The same control is available as the
   next fold; unknown tokens drop at fold time (a typo never unpins), and
   legacy v2 arguments fold identically (`on` → `['all']`, `off` → `[]`,
   `toggle` → between them).
-- **Per-agent effective value with inheritance and no ceiling**: each
-  agent's availability is its own pinned token list, else the pinned token
-  list of its tree's root (teammates inherit the lead's choice until they
-  pin their own), else the usage-derived tree default. A teammate may
-  therefore hold servers its lead does not.
+- **Per-chat authority, no inheritance, no ceiling**: a chat's availability
+  is its own pinned token list, else — for the tree ROOT only — its own
+  usage-derived default. Teammates never inherit the lead's pin or usage: an
+  unpinned teammate holds nothing until a grant pins servers into its own
+  session (the lead tool, the user's model-menu cell, or `/mcp-tools` in
+  that chat). A teammate may therefore hold servers its lead does not — but
+  only through an explicit grant.
 - **Device groups (config)**: `groups: [{ id, servers, leadGrantable,
   referencePath }]`. Group ids are the command/tool tokens; a group with
   `leadGrantable: false` (and every server outside lead-grantable groups)
@@ -189,11 +191,13 @@ to the model in this session. The same control is available as the
   next fold; unknown tokens drop at fold time (a typo never unpins), and
   legacy v2 arguments fold identically (`on` → `['all']`, `off` → `[]`,
   `toggle` → between them).
-- **Per-agent effective value with inheritance and no ceiling**: each
-  agent's availability is its own pinned token list, else the pinned token
-  list of its tree's root (teammates inherit the lead's choice until they
-  pin their own), else the usage-derived tree default. A teammate may
-  therefore hold servers its lead does not.
+- **Per-chat authority, no inheritance, no ceiling**: a chat's availability
+  is its own pinned token list, else — for the tree ROOT only — its own
+  usage-derived default. Teammates never inherit the lead's pin or usage: an
+  unpinned teammate holds nothing until a grant pins servers into its own
+  session (the lead tool, the user's model-menu cell, or `/mcp-tools` in
+  that chat). A teammate may therefore hold servers its lead does not — but
+  only through an explicit grant.
 - **Device groups (config)**: `groups: [{ id, servers, leadGrantable,
   referencePath }]`. Group ids are the command/tool tokens; a group with
   `leadGrantable: false` (and every server outside lead-grantable groups)
@@ -312,8 +316,9 @@ the usage-derived default (no explicit toggle) never trigger a delivery.
  and are matched
   case-sensitively, like server names.
 - A forked chat ignores selection pins inside the forked-in prefix (the
-  fork starts unpinned, like a new chat), while inherited MCP usage still
-  counts toward the usage-derived default.
+  fork starts unpinned, like a new chat); when the fork runs as the tree
+  root, MCP usage inside the inherited prefix still counts toward its
+  usage-derived default.
 - `/mcp-tools` works in any session of a tree; its `command/run` pins the
   receiving session's own log, so a teammate chat changes only that
   teammate.
@@ -354,12 +359,22 @@ the usage-derived default (no explicit toggle) never trigger a delivery.
   `mcp__` tool the chat's effective set excludes. Compute failures inside
   the reconciler are caught and logged, never crashing the listener
   chain.
-- **Root-only usage default**: the usage-derived fallback for any agent
-  without a pin is the ROOT's OWN session usage — never other tree members'.
-  A lead that grants a server to a teammate (the teammate then uses it)
-  stays off by default, and so does every unpinned sibling; the lead's own
-  usage still defaults it on. Children without pins inherit the root's
-  default, keeping lead-to-teammate inheritance intact.
+- **Root-only usage default, no inheritance**: only the tree ROOT falls
+  back to usage (its OWN session usage — never other members'). A teammate
+  without its own pin holds nothing: a grant to a teammate (and the
+  teammate's use of it) never defaults the lead, a sibling, or a later
+  teammate on. Every server a teammate may use is granted explicitly into
+  its session.
+- **Fail-closed reconciliation**: when the effective set cannot be derived
+  (a cold resume announces the agent before `subagents.rootOf()` reports
+  its activation, and the lookup throws), the plugin denies EVERY live MCP
+  tool instead of skipping the sync. Teammates are disposed after each turn
+  and rebuilt on wake, so this window recurs; failing open left the first
+  request after every wake unrestricted — the whole MCP registry leaked for
+  one request, then the pre-step healing restricted the next one (visible
+  as MCP tools flapping on every wake). The tree lookup is strict for this
+  reason: swallowing it as "this agent is its own root" would fall through
+  to the agent's own usage and resurrect servers it once used.
 - **Grant recovery**: every transition's RESULTING set — not only its
   additions, so a server kept or re-pinned by the grant is covered too —
   is checked against the mounted MCP manager (when present). A

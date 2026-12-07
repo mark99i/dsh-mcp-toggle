@@ -30,17 +30,19 @@ which have no model menu.
   and/or server names as tokens. Without groups, servers are still
   individually toggleable, and nothing is grantable by the lead tool
   (ungrouped servers are user-only by design).
-- **Per-agent values with inheritance and no ceiling**: each agent's
-  availability is its own pinned token list, else the lead's pin (teammates
-  inherit the lead's choice until overridden), else the usage-derived
-  default. The lead may hold fewer servers than a teammate — and can read
-  or set any teammate through the `mcp_availability {session, allow?}`
-  tool (`allow` is the replacement list of group ids and/or server names;
-  omit it to read; writes are lead-only, limited to lead-grantable groups,
-  and the lead may not target itself — its own availability is
-  user-controlled). A teammate may call the tool only for itself, without
-  `allow`, to read its own status; the reply tells it to ask the lead.
-  A teammate chat can also run `/mcp-tools` in its own composer.
+- **Per-chat authority, no inheritance, no ceiling**: each chat's
+  availability is its own pinned token list, else — for the tree ROOT only —
+  its own usage-derived default. Teammates never inherit the lead's pin or
+  usage: an unpinned teammate starts with nothing, and every server it may
+  use is granted explicitly into its own session (the lead tool, the user's
+  model-menu cell, or `/mcp-tools` in that chat). The lead may hold fewer
+  servers than a teammate, and can read or set any teammate through the
+  `mcp_availability {session, allow?}` tool (`allow` is the replacement list
+  of group ids and/or server names; omit it to read; writes are lead-only,
+  limited to lead-grantable groups, and the lead may not target itself — its
+  own availability is user-controlled). A teammate may call the tool only for
+  itself, without `allow`, to read its own status; the reply tells it to ask
+  the lead.
 - While off, MCP tool declarations leave that agent's request `tools` array
   and stop consuming prompt tokens (via the stock `tools.restrict()`
   mechanism).

@@ -64,6 +64,8 @@ function makeWorld() {
 		names: new Map(),
 		/** Optional fake mcpManager service; undefined means not mounted. */
 		mcpManager: undefined,
+		/** Agent ids whose subagents.rootOf throws (a cold-resume window). */
+		rootOfThrows: new Set(),
 		registeredProjections: [],
 		restrictions: [],
 		disposedRestrictions: [],
@@ -165,7 +167,10 @@ function makeContext(projections) {
 		sessionProjections: projections,
 		agents: { list: () => [...world.agents.values()], get: (id) => world.agents.get(id) },
 		subagents: {
-			rootOf: (agent) => agent.root ?? agent,
+			rootOf: (agent) => {
+				if (world.rootOfThrows?.has(agent?.id)) throw new Error("agent has no active runtime owner");
+				return agent.root ?? agent;
+			},
 			async resolveName(caller, name, signal) {
 				const id = world.names.get(name);
 				const target = id === undefined ? undefined : world.agents.get(id);
@@ -273,16 +278,14 @@ test("host apply: new chat defaults off, toggle pins to the chat, restriction li
 		// A status invocation records no selection.
 		assert.equal(world.restrictions.length, 2);
 
-		// /mcp-tools on (from the root, like the model-menu switch) lifts every
-		// restriction in the tree; the view change drove it.
+		// /mcp-tools on (from the root, like the model-menu switch) lifts the
+		// ROOT's restriction only: the unpinned teammate never inherits it.
 		const on = await runCommand(projections, root, "on");
 		assert.equal(on.kind, "success");
 		assert.match(on.text, /available/);
-		assert.equal(world.restrictions.length, 0);
-		assert.equal(world.disposedRestrictions.length, 2);
+		assert.deepEqual(world.restrictions.map((entry) => entry.agentId), ["s-child"]);
 
-		// A subagent invocation now pins the CHILD's own value: with the root
-		// enabled, the child turns itself off and only it gets restricted.
+		// A subagent invocation pins the CHILD's own value off: still restricted.
 		const childAttempt = await runCommand(projections, child, "off");
 		assert.equal(childAttempt.kind, "success");
 		assert.match(childAttempt.text, /hidden/);
@@ -307,7 +310,7 @@ test("host apply: new chat defaults off, toggle pins to the chat, restriction li
 		assert.equal(bad.kind, "error");
 		assert.deepEqual(world.restrictions.map((entry) => entry.agentId).sort(), before);
 
-		// A fresh subagent created while off inherits the restriction.
+		// A fresh subagent is restricted too (own authority, no inheritance).
 		const late = makeAgent("s-late", makeSession("s-late"), root);
 		world.agents.set(late.id, late);
 		world.emit("agent/created", { agent: late });
@@ -354,7 +357,7 @@ test("host apply: no ceiling — a child chat can enable itself while the lead s
 	}
 });
 
-test("host apply: teammates inherit the lead pin until they pin their own", async () => {
+test("host apply: teammates never inherit the lead pin; each chat is its own authority", async () => {
 	world = makeWorld();
 	const projections = projectionRegistry();
 	const root = makeAgent("s-root3", makeSession("s-root3"));
@@ -366,17 +369,19 @@ test("host apply: teammates inherit the lead pin until they pin their own", asyn
 
 	const disposePlugin = await host.apply(world.context);
 	try {
-		// The lead enables the tree: the unpinned teammate inherits ON.
+		// The lead enables sheets for itself: the unpinned teammate stays OFF
+		// (deny all live MCP tools), it does not inherit the lead's ON.
 		await runCommand(projections, root, "on");
-		assert.deepEqual(world.restrictions, []);
-		// The teammate pins its own OFF: only it drops out.
-		await runCommand(projections, first, "off");
 		assert.deepEqual(world.restrictions.map((entry) => entry.agentId), ["s-first"]);
-		// A teammate born later still inherits the lead's ON, not the sibling's.
+		assert.deepEqual(world.restrictions[0].deny, ["mcp__srv__one"]);
+		// A teammate born later is also OFF, never inheriting the lead's ON.
 		const late = makeAgent("s-late3", makeSession("s-late3"), root);
 		world.agents.set(late.id, late);
 		world.emit("agent/created", { agent: late });
-		assert.deepEqual(world.restrictions.map((entry) => entry.agentId), ["s-first"]);
+		assert.deepEqual(world.restrictions.map((entry) => entry.agentId).sort(), ["s-first", "s-late3"]);
+		// An explicit pin in the teammate's own chat is what grants it.
+		await runCommand(projections, late, "on");
+		assert.equal(world.restrictions.some((entry) => entry.agentId === "s-late3"), false);
 	} finally {
 		await disposePlugin();
 	}
@@ -1503,6 +1508,47 @@ test("host apply: a teammate's granted usage never defaults the lead or a siblin
 		});
 		const rootEntries = world.restrictions.filter((entry) => entry.agentId === root.id);
 		assert.equal(rootEntries.every((entry) => entry.deny.length === 0), true, "the lead's own usage defaults it on");
+	} finally {
+		await disposePlugin();
+	}
+});
+
+test("host apply: an unreadable effective set fails closed (deny all live MCP)", async () => {
+	world = makeWorld();
+	const projections = projectionRegistry();
+	const root = makeAgent("s-lead17", makeSession("s-lead17"));
+	world.agents.set(root.id, root);
+	world.commit = (session, event) => projections.commit(session, event);
+	world.context = makeContext(projections);
+
+	const disposePlugin = await host.apply(world.context);
+	try {
+		// The lead's own USAGE (no pin) defaults it ON: unrestricted.
+		world.commit(root.session, {
+			type: "tool/call",
+			data: { turn: 1, step: 1, callId: "c1", name: "mcp__srv__one", arguments: "{}" },
+		});
+		assert.equal(world.restrictions.some((entry) => entry.agentId === root.id), false);
+
+		// A scope rebuild (cold resume) disposes the old scope's restriction,
+		// and the creation-time sync hits the resume window where the tree
+		// lookup throws. The plugin must deny every live MCP tool (fail
+		// CLOSED) instead of leaving the rebuild unrestricted for its first
+		// request — the flapping leak.
+		world.emit("agent/disposed", { agent: root });
+		world.rootOfThrows = new Set([root.id]);
+		const resumed = makeAgent(root.id, root.session);
+		world.agents.set(resumed.id, resumed);
+		world.emit("agent/created", { agent: resumed });
+		const entry = world.restrictions.find((item) => item.agentId === root.id);
+		assert.ok(entry !== undefined, "the resumed scope is restricted");
+		assert.deepEqual(entry.deny, ["mcp__srv__one"]);
+		assert.match(world.warnings.join("; "), /denying all MCP tools for now/);
+
+		// Once the lookup works again, the true (usage-derived ON) set returns.
+		world.rootOfThrows = new Set();
+		world.emit("tools/change");
+		assert.equal(world.restrictions.some((item) => item.agentId === root.id), false);
 	} finally {
 		await disposePlugin();
 	}

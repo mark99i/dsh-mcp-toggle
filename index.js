@@ -397,39 +397,41 @@ export async function apply(ctx, config = {}) {
   }
 
   /**
-   * The usage-derived default for a tree: the ROOT's OWN session usage only.
-   * A grant to a teammate must not leak upward (the lead never granted
-   * itself anything) or sideways (a sibling never granted anything):
-   * children without pins inherit the root's default — its own usage or
-   * its pin — never other members' usage.
+   * The root's OWN session usage. Only the tree root has a usage-derived
+   * default; teammates never inherit it (see effectiveSetOf).
    */
   const usedServersInTree = (rootId) => {
     const out = new Set()
     for (const agent of ctx.agents.list()) {
-      const root = rootOf(agent)
-      if (root.session.id !== rootId) continue
-      if (agent !== root) continue
+      if (agent.session.id !== rootId) continue
       for (const server of stateOf(agent.session)?.usedServers ?? []) out.add(server)
     }
     return out
   }
 
   /**
-   * Effective MCP availability for one agent as a set of server names, with
-   * inheritance: the agent's own pinned token list first, else the pinned
-   * token list of its tree's root, else the usage-derived tree default.
-   * There is deliberately NO ceiling: a teammate may hold servers its lead
+   * Effective MCP availability for one agent as a set of server names.
+   * Each chat is its own authority: its own pinned token list, else — for the
+   * tree ROOT only — its own usage-derived default. Teammates NEVER inherit
+   * the lead's pin or usage: an unpinned teammate holds nothing, and every
+   * server it may use is granted explicitly into its own session (the lead
+   * tool, the user's model-menu cell, or the user's command in that chat).
+   * There is deliberately no ceiling: a teammate may hold servers its lead
    * does not.
    */
   const effectiveSetOf = (agent) => {
     if (agent === undefined) return new Set()
     const own = stateOf(agent.session)?.selection
     if (own !== undefined) return resolveTokens(own)
-    const root = rootOf(agent)
-    if (root !== agent) {
-      const inherited = stateOf(root.session)?.selection
-      if (inherited !== undefined) return resolveTokens(inherited)
-    }
+    // STRICT tree lookup: a cold resume announces the agent before its
+    // activation settles, and subagents.rootOf() throws for that window.
+    // Swallowing it as "this agent is its own root" would fall through to the
+    // agent's OWN usage — for a teammate that once used a server through an
+    // earlier grant, that resurrects the server and leaves the rebuilt scope
+    // unrestricted for the first request (the wake-time flapping leak).
+    // Let the failure surface: the caller then fails closed (deny all MCP).
+    const root = ctx.subagents.rootOf(agent)
+    if (root !== agent) return new Set()
     return usedServersInTree(root.session.id)
   }
 
@@ -513,12 +515,15 @@ export async function apply(ctx, config = {}) {
       const allowed = effectiveSetOf(agent)
       names = mcpGlobalNames().filter((name) => !allowed.has(serverOfToolName(name)))
     } catch (error) {
-      // A transient failure while an agent materializes (a cold resume can
-      // announce the agent before its projection cells or scope settle)
-      // must not crash the listener chain; the next agent/pre-step
-      // re-attempts the sync before any model request.
-      ctx.logger.warn(`mcp-toggle: could not compute the MCP restriction for agent "${agent?.id}": ${error instanceof Error ? error.message : String(error)}`)
-      return
+      // FAIL CLOSED. A transient failure while an agent materializes (a cold
+      // resume announces the agent before its activation, projection cells or
+      // scope settle, and rootOf/stateOf can throw) previously skipped the
+      // sync entirely, leaving the rebuilt scope unrestricted — the first
+      // request after every wake then resolved the WHOLE MCP registry. Deny
+      // every live MCP tool instead; the next successful sync restores the
+      // true set before the following request.
+      ctx.logger.warn(`mcp-toggle: could not compute the MCP restriction for agent "${agent?.id}", denying all MCP tools for now: ${error instanceof Error ? error.message : String(error)}`)
+      names = mcpGlobalNames()
     }
     const key = names.join('\u0000')
     const entry = restrictionBook.get(agent.id)
