@@ -102,19 +102,20 @@ inside the checkout — Node resolves a symlinked package's dependencies from
 its real path. Details in [docs/DETAIL.md](docs/DETAIL.md); русский
 краткий обзор — [README.ru.md](README.ru.md).
 
-**DSH compatibility:** DSH **0.2.2-rc.5 through 0.3.x**
-(`engines.dsh: ">=0.2.2-rc.5 <0.4.0"`). DSH 0.3 replaced the tool-registry
-listing API (`ctx.tools.definitions()` → `ctx.tools.names()`); the plugin
-feature-detects both lines, so the same build runs on the 0.2 and 0.3
-tool registries and both UI generations. Dependency versions follow the
-0.3 runtime (`@deepseek-ai/schemastery` 3.20.0, `zod` 4.6.6) and work on
-0.2 as well — both are resolved from the plugin's own `node_modules`.
-Note for in-place upgrades of a **local link** install on a running 0.2
-host: Node caches the resolved dependency paths per importing module, so
-if `pnpm install` replaces old `.pnpm/…@old` directories while DSH is
-running, reloading the row fails with `ERR_MODULE_NOT_FOUND` until DSH is
-restarted (or the old paths are aliased to the new ones). Installing via
-the Plugins page / market (immutable versions) does not hit this.
+**Tested with:** DSH **0.2.2-rc.5** and **0.3.0-rc.2**. No DSH version is
+required (`engines.dsh: "*"`): DSH 0.3 replaced the tool-registry listing
+API (`ctx.tools.definitions()` → `ctx.tools.names()`), and the plugin
+feature-detects whichever is present, so the same build runs on the 0.2
+and 0.3 tool registries and both UI generations. Runtime dependencies
+(`@deepseek-ai/schemastery`, `zod`) are declared as caret ranges and
+resolved from the plugin's own `node_modules` (not tied to the host's
+copies). Note for in-place upgrades of a **local link** install on a
+running 0.2 host: Node caches the resolved dependency paths per importing
+module, so if `pnpm install` replaces old `.pnpm/…@old` directories while
+DSH is running, reloading the row fails with `ERR_MODULE_NOT_FOUND` until
+DSH is restarted (or the old paths are aliased to the new ones).
+Installing via the Plugins page / market (immutable versions) does not
+hit this.
 
 Tests: `npm test` (pure projection logic + a host-side integration run on a
 fake cordis context; no network, no running DSH).
