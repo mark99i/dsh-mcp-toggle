@@ -64,6 +64,8 @@ function makeWorld() {
 	const world = {
 		commands: [],
 		tools: [],
+		/** Tool-registry API the fake exposes: 0.3 `names()` (default) or 0.2 `definitions()`. */
+		toolsApi: "names",
 		names: new Map(),
 		/** Optional fake mcpManager service; undefined means not mounted. */
 		mcpManager: undefined,
@@ -184,7 +186,15 @@ function makeContext(projections) {
 			},
 		},
 		tools: {
-			definitions: () => world.toolDefs,
+			...(world.toolsApi === "definitions"
+				? { definitions: () => world.toolDefs }
+				: {
+					// 0.3 ToolRegistry: names(scope) → { restrictable, known }, before restrictions.
+					names: () => {
+						const names = new Set(world.toolDefs.map((definition) => definition.name));
+						return { known: names, restrictable: new Set(names) };
+					},
+				}),
 			register(definition) {
 				world.tools.push(definition);
 				return () => {
@@ -328,6 +338,36 @@ test("host apply: new chat defaults off, toggle pins to the chat, restriction li
 	assert.equal(world.commands.length, 0);
 	assert.equal(world.tools.length, 0);
 	assert.equal(world.warnings.length, 0, `unexpected warnings: ${world.warnings.join("; ")}`);
+});
+
+test("host apply: the MCP names come from tools.names() on 0.3 and tools.definitions() on 0.2", async () => {
+	// 0.3 removed definitions(); 0.2 has no names(). Both registry shapes must
+	// drive the same deny set, and only the names()/definitions() surface
+	// actually present on ctx.tools may be called.
+	for (const toolsApi of ["names", "definitions"]) {
+		world = makeWorld();
+		world.toolsApi = toolsApi;
+		world.toolDefs = [{ name: "bash" }, { name: "mcp__srv__one" }, { name: "mcp__other__two" }];
+		const projections = projectionRegistry();
+		const session = makeSession(`s-api-${toolsApi}`);
+		const root = makeAgent(session.id, session);
+		world.agents.set(root.id, root);
+		world.commit = (session, event) => projections.commit(session, event);
+		world.context = makeContext(projections);
+		const disposePlugin = await host.apply(world.context);
+		try {
+			// Off by default: every MCP tool is denied, non-MCP tools are left alone.
+			const entry = world.restrictions.find((item) => item.agentId === root.id);
+			assert.ok(entry !== undefined, `${toolsApi}: the agent is restricted`);
+			assert.deepEqual(entry.deny, ["mcp__other__two", "mcp__srv__one"], `${toolsApi}: deny set`);
+			// A new tool from either registry reaches the next reconcile.
+			world.toolDefs.push({ name: "mcp__added__three" });
+			world.emit("tools/change");
+			assert.deepEqual(world.restrictions.find((item) => item.agentId === root.id).deny, ["mcp__added__three", "mcp__other__two", "mcp__srv__one"], `${toolsApi}: added tool denied`);
+		} finally {
+			await disposePlugin();
+		}
+	}
 });
 
 test("host apply: no ceiling — a child chat can enable itself while the lead stays off", async () => {

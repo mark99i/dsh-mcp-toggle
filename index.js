@@ -504,15 +504,33 @@ export async function apply(ctx, config = {}) {
     return typeof config.referencePath === 'string' ? config.referencePath.trim() : ''
   }
 
-  /** Sorted mcp__ tool names; the sort keeps the restriction deny key stable. */
+  /**
+   * Sorted mcp__ tool names the registry currently offers, independent of
+   * the selected tool root and of this agent's restrictions; the sort keeps
+   * the restriction deny key stable.
+   *
+   * Registry API differs by DSH line: 0.2 exposes `tools.definitions(scope)`
+   * (removed in 0.3); 0.3 exposes `tools.names(scope)` returning
+   * `{ restrictable, known }` before restrictions. Both are supported.
+   */
   const mcpGlobalNames = () => {
-    const names = []
+    const names = new Set()
+    if (typeof ctx.tools.names === 'function') {
+      const listing = ctx.tools.names()
+      for (const name of listing?.known ?? []) {
+        if (typeof name === 'string' && name.startsWith('mcp__')) names.add(name)
+      }
+      for (const name of listing?.restrictable ?? []) {
+        if (typeof name === 'string' && name.startsWith('mcp__')) names.add(name)
+      }
+      return [...names].sort()
+    }
     for (const definition of ctx.tools.definitions()) {
       if (typeof definition?.name === 'string' && definition.name.startsWith('mcp__')) {
-        names.push(definition.name)
+        names.add(definition.name)
       }
     }
-    return names.sort()
+    return [...names].sort()
   }
 
   /**

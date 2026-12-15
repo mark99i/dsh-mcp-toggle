@@ -63,13 +63,22 @@ function packageFile(pkgDir, subpath) {
 
 registerHooks({
 	resolve(specifier, context, nextResolve) {
-		// zod is a declared dependency resolved from this project's node_modules
-		// when installed; a bare checkout falls back to the DSH installation copy.
+		// zod and @deepseek-ai/schemastery are declared dependencies resolved
+		// from this project's node_modules when installed (the real user
+		// layout). Only a bare checkout without `pnpm install` falls back to
+		// the DSH installation copy, so installed tests exercise the exact
+		// dependency versions the manifest declares.
+		if (specifier !== "zod" && !specifier.startsWith("@deepseek-ai/")) return nextResolve(specifier, context);
+		try {
+			return nextResolve(specifier, context);
+		} catch {
+			// No local copy: fall through to the installation mapping below.
+		}
 		if (specifier === "zod") {
 			const zodDir = path.join(DSH_MODULES, "zod");
+			if (!existsSync(zodDir)) return nextResolve(specifier, context);
 			return nextResolve(pathToFileURL(path.join(zodDir, packageEntry(zodDir))).href, context);
 		}
-		if (!specifier.startsWith("@deepseek-ai/")) return nextResolve(specifier, context);
 		const [, pkg, ...rest] = specifier.split("/");
 		if (pkg === void 0 || pkg.length === 0) return nextResolve(specifier, context);
 		const pkgDir = path.join(DSH_MODULES, "@deepseek-ai", pkg);
